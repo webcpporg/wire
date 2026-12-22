@@ -1,0 +1,94 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+[#wire-bridge]
+== Bridges between formats
+
+`wire::forward(event, writer, ec)` writes one generic event into a format's _event writer_, a
+thin adapter over its push encoder. `wire::encoder_visitor<W>` presents the writer as a
+visitor, so `wire::drive` pumps a cursor of one format into the encoder of another without an
+intermediate document.
+
+A writer declares only the operations its format represents exactly, each returning a result
+contextually convertible to bool, plus `error_of(result)`:
+
+[cols="2,3",options="header"]
+|===
+| Writer operation | Receives
+| `begin_array(count)`, `begin_map(count)` | The declared count as a `std::optional<std::uint64_t>`; a writer that needs a count refuses an empty one.
+| `end_array()`, `end_map()` | Container ends.
+| `null()`, `undefined()`, `boolean(b)` | Scalars without payload.
+| `integer(negative, argument)` | An integer, -1 - `argument` when `negative`. A writer that keeps integer widths declares `integer(negative, argument, subtype)` instead and receives the producer's width code.
+| `decimal(text)` | An integer spelled in decimal, beyond 64 bits.
+| `floating(width, bits)` | An IEEE value of 16, 32 or 64 bits.
+| `text(s)`, `bytes(b)` | Complete strings.
+| `tag(n)`, `extension(type, payload)`, `native(type, encoding)` | Format-specific values.
+|===
+
+This writer accepts arrays with a count, maps, text and 64-bit signed integers, and declares
+nothing else:
+
+[source,cpp]
+----
+include::{examples}/bridge.cpp[tag=writer,indent=0]
+----
+
+Events the writer represents are written:
+
+[source,cpp]
+----
+include::{examples}/bridge.cpp[tag=forward,indent=0]
+----
+
+An event the writer lacks, an unsupported fragment, a count the writer requires but the source
+does not give, or a value outside the target's domain is refused, and nothing is written for
+it:
+
+[source,cpp]
+----
+include::{examples}/bridge.cpp[tag=refused,indent=0]
+----
+
+A pump stops at the first refusal and leaves the cursor on the refused event:
+
+[source,cpp]
+----
+include::{examples}/bridge.cpp[tag=pump,indent=0]
+----
+
+[listing]
+----
+include::{examples}/bridge.expected[]
+----
+
+`forward` reports what it refuses itself, a missing operation or an invalid fragment, as
+`wire::errc::unsupported_value` in the `webcpp.wire` category, since it knows no binding; what
+the writer refuses keeps the writer's code (here `unsupported_shape` for the unsized array).
+A format that wants its own code for both wraps `forward`, as BSON's `adapters::forward` does.
+
+A parser can reuse a scratch buffer or its caller's input slot as soon
+as the callback returns. An event writer must consume each payload
+during the call. If a packet will be drained later, use its ordinary
+`write` operation for these bytes. Reserve `write_borrowed` for a
+source that remains alive and unchanged until delivery.
+
+A writer can receive the optional container marker by accepting a second
+`subtype` argument on either begin operation. UBJSON uses this to retain
+optimized arrays and objects. A writer that only needs a count stays unchanged.
+
+For a split text or byte string, provide `wire::fragment_state fragments{}`
+and `fragment(event, first)`. Open the encoder on the first part, consume
+the borrowed payload within the call and close it when `partial` is false.
+Every part must carry the same total length, kind, position and depth. The
+bridge checks the remaining byte count before each call. It cannot recover
+indefinite chunk boundaries. An invalid continuation leaves earlier output
+in place. Reset both the writer and encoder before starting a new stream.
+
+A source flags a non-preferred head that cannot be reproduced. Wire rejects
+that event before writing anything for it. Unmarked events carry values and
+may have several encodings. The conformance suite checks exact bytes in both
+directions for canonical MessagePack and CBOR and refusal of a non-shortest
+CBOR integer sent to MessagePack.

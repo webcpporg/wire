@@ -1,0 +1,6 @@
+manifest: ok, 1 file demo 42, tag kind archive
+unknown key: unknown_field, entry kept 7
+ignored: ok, entry x 1
+missing key: missing_field, entry x 1
+wrong kind: type_mismatch, entry x 1
+unique names: sink_rejected, kept a b

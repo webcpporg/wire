@@ -1,0 +1,28 @@
+{
+    "boundaries": [
+        {
+            "headers": [
+                "include/webcpp/wire.hpp",
+                "include/webcpp/wire/*.hpp"
+            ],
+            "must-not-include": [
+                "webcpp/bencode",
+                "webcpp/cbor",
+                "webcpp/message_pack",
+                "webcpp/bson",
+                "webcpp/ubjson",
+                "webcpp/csv",
+                "webcpp/data_formats",
+                "webcpp/document",
+                "webcpp/codecs",
+                "webcpp/crypto",
+                "boost/json",
+                "boost/asio",
+                "boost/beast",
+                "filesystem",
+                "emscripten"
+            ],
+            "why": "The core is format independent: it names no grammar, no document model, no JSON storage, no transport and no runtime."
+        }
+    ]
+}

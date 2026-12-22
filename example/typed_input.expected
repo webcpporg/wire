@@ -1,0 +1,6 @@
+manifest: ok, done true, stopped true, file demo 42, tag kind archive
+negative length: integer_overflow, entry kept 7
+2^64 length: integer_overflow, entry kept 7
+text length: type_mismatch, entry kept 7
+unknown key: unknown_field, entry kept 7
+ignored: ok, entry x 1

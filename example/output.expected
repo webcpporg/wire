@@ -1,0 +1,35 @@
+manifest, declaration order:
+begin_record 2
+  field files
+  begin_sequence 1
+    begin_record 2
+      field name
+      leaf "demo"
+      field length
+      leaf 42
+    end_record
+  end_sequence
+  field tags
+  begin_map 2
+    map_key kind
+    leaf "archive"
+    map_key origin
+    leaf "upload"
+  end_map
+end_record
+file_entry, bytewise order:
+begin_record 2
+  field length
+  leaf 42
+  field name
+  leaf "demo"
+end_record
+file_entry, two operations per call:
+begin_record 2
+  field name
+refused leaf
+  leaf "demo"
+  field length
+refused leaf
+  leaf 42
+end_record

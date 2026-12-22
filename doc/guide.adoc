@@ -1,0 +1,103 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+[#wire-introduction]
+== Introduction
+
+Wire is the layer WebCPP's data formats share. An application describes a type once with
+Boost.Describe. Every format then writes it, reads it directly from its parser's events and
+projects it from its views with the same keys and the same checks, in the key order the format
+requires.
+
+Wire holds no grammar. Each format keeps its token recognizer, framing, length rules, escaping,
+canonical rules, native events, native views and error codes. A format supplies a small
+_binding_ that says which {cpp} types are its leaves, how a view is navigated and how a writer
+is driven. Wire contains no concrete format, no document model, no JSON storage, no transport
+and no runtime, and builds without any of them. Six formats use it: Bencode, CBOR, MessagePack,
+BSON, UBJSON and CSV.
+
+Wire provides, each in a header of its own under `webcpp/wire/`:
+
+* the schema of a described record: its keys, their precedence and its key orders
+  (`schema.hpp`, `names.hpp`, `shape.hpp`);
+* a resumable output traversal that drives a format's writer one operation at a time, and a
+  pull serializer built on it (`output.hpp`, `serializer.hpp`, `sink.hpp`);
+* projection of a format's view into application values (`project.hpp`, `destination.hpp`);
+* generic events, the cursor contract, a pump, and typed input from events (`event.hpp`,
+  `cursor.hpp`, `visitor.hpp`, `input.hpp`);
+* a loss-checked bridge from events into a format's encoder (`bridge.hpp`);
+* the shared error conditions (`error.hpp`).
+
+`webcpp/wire.hpp` includes them all. Most applications include a format's header instead,
+which brings the parts of Wire that format uses.
+
+[#wire-quick-start]
+== Quick start
+
+Use a {cpp}23 compiler and Boost 1.93. Place this library at `libs/wire` in the WebCPP
+superproject. Wire is header only; its target `/webcpp/wire//wire` supplies `webcpp/wire.hpp`.
+Build and run the first example with the superproject's B2:
+
+[source,bash]
+----
+b2 libs/wire/example//schema.output
+----
+
+Describe a record and rename one of its members once, for every format:
+
+[source,cpp]
+----
+include::{examples}/schema.cpp[tag=record,indent=0]
+----
+
+A binding states which leaves a format admits, and may rename a member again for that format
+alone:
+
+[source,cpp]
+----
+include::{examples}/schema.cpp[tag=binding,indent=0]
+----
+
+The schema holds every key order a writer can select, computed at compile time:
+
+[source,cpp]
+----
+include::{examples}/schema.cpp[tag=orders,indent=0]
+----
+
+The example prints the keys of each binding in each order, then looks a member up:
+
+[listing]
+----
+include::{examples}/schema.expected[]
+----
+
+Bencode writes `d6:lengthi42e4:name4:demoe` (keys in unsigned byte order) and deterministic CBOR
+writes `a2 64 6e 61 6d 65 64 64 65 6d 6f 66 6c 65 6e 67 74 68 18 2a` (shorter keys first) for
+the same `file_entry{"demo", 42}`; both are recovered from their views by the same projection
+(`test/conformance/milestone.cpp`).
+
+[#wire-decisions]
+== Which path to use
+
+[cols="1,2,2",options="header"]
+|===
+| You want | Use | Cost
+| Every event, no materialization | the format's parser with your handler | Format-specific nesting storage. Treat each span as borrowed for one callback.
+| To step through events yourself | the format's cursor and `wire::drive` | Stable input; one event at a time
+| One top-level field | the format's selection (for example Bencode `views::find_view`) | No index
+| Repeated navigation | the format's views (an index over stable input) | Index storage from a memory resource or fixed storage
+| Lazy access with late errors | CBOR item views | Errors surface where you read
+| A new application value from bytes | `codecs::decode<T>(format, bytes)` with the optional adapter | Publishes the value on success
+| Reuse an existing value | `codecs::decode_into(format, bytes, destination)` | May retain storage. An error after reading starts can leave partial output.
+| Typed input from events | `wire::typed_reader` driven by the format's cursor | No index. The default reader stages a root record before assignment.
+| An application value from an existing view | the format's `adapters::project`, built on `wire::project` | No reparse; destination storage only
+| A container of your choice | any destination meeting the concepts, including Boost.MultiIndex | Refused insertions are errors
+| A complete encoding | `codecs::encode(format, value)` with the optional adapter | Owning result
+| Push output | the format's encoder, driven by `wire::output_traversal` | Caller sink
+| Output into caller buffers | the format's serializer, built on `wire::basic_serializer` | One encoder operation in flight
+| One format's events in another format | `wire::forward` or `wire::encoder_visitor` with the target's event writer | No intermediate document; lossy events refused
+|===

@@ -1,0 +1,236 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+[#wire-projection]
+== Projection
+
+`wire::project<Binding>(node, out, ec)` fills a destination from a node of a format's view. It
+only navigates the view: it never reparses or re-encodes. A binding visits elements and entries
+with callbacks, so a lazily checked view reports a malformed descendant during projection.
+
+[cols="2,3",options="header"]
+|===
+| Binding member | Role
+| `each_element(node, f, ec)` | Calls `f(element)` for each element of an array node until it returns false; sets `ec` for another kind or a malformation found on the way.
+| `each_entry(node, f, ec)` | Calls `f(key, value)` for each entry of a map node, likewise.
+| `record_key(key, ec)` or `record_key(key)` | The text of a key as a `std::optional<std::string_view>`; nullopt reports a key that cannot name a member (`type_mismatch`).
+| `read_key(key, out, ec)` | Converts the key of a dynamic map entry.
+| `read_leaf(node, out, ec)` | Converts a leaf.
+| `entry_count(node)` with `canonical_record_order` | Optional. The binding's strict views guarantee unique keys in that order, so records are matched by position in O(n).
+| `element_count(node)` | Optional. A count used to reserve sequence storage, capped at 1 MiB of elements unless the binding also declares `validated_counts` because it checked counts against the input.
+| `error(errc)` | Optional. Translates a shared condition into the format's own code.
+|===
+
+A toy view, a tree of decoded nodes, shows a complete binding. A format's view indexes its
+encoded input instead and hands out borrowed nodes:
+
+[source,cpp]
+----
+include::{examples}/projection.cpp[tag=view,indent=0]
+----
+
+[source,cpp]
+----
+include::{examples}/projection.cpp[tag=binding,indent=0]
+----
+
+Projecting a nested manifest:
+
+[source,cpp]
+----
+include::{examples}/projection.cpp[tag=project,indent=0]
+----
+
+Records are closed: missing, unknown and repeated keys are errors, unless
+`project_options{.unknown = wire::unknown_keys::ignore}` skips unknown entries. A record or
+scalar is assigned only after it converted completely, so a failure leaves the destination as
+it was:
+
+[source,cpp]
+----
+include::{examples}/projection.cpp[tag=closed,indent=0]
+----
+
+A destination may refuse an element, as a unique index refuses an equivalent key. The refusal
+is an error (`sink_rejected` in Wire's domain), never a silent success:
+
+[source,cpp]
+----
+include::{examples}/projection.cpp[tag=unique,indent=0]
+----
+
+[source,cpp]
+----
+include::{examples}/projection.cpp[tag=refused,indent=0]
+----
+
+[listing]
+----
+include::{examples}/projection.expected[]
+----
+
+A root sequence or map is cleared and receives each complete entry; a failure can leave a
+prefix of complete entries, as the unique names show. Use staging and swap, or a transaction,
+when atomicity matters.
+
+[#wire-events]
+== Events and cursors
+
+`wire::event` is the generic projection of a format's native events. It is small and trivially
+copyable, and it borrows its payload:
+
+[cols="1,3",options="header"]
+|===
+| Member | Meaning
+| `kind` | One of `wire::event_kind`: container boundaries, `null`, `undefined`, `boolean`, `integer`, `decimal`, `floating`, `text`, `bytes`, `tag`, `extension` or `native`.
+| `where`, `depth` | Position in the parent (root, element, key, value) and nesting depth, when the producer knows them.
+| `negative`, `argument` | An integer is `argument`, or -1 - `argument` when `negative`: the range -2^64^ to 2^64^-1. A boolean, a tag number or the raw IEEE bits also travel in `argument`.
+| `width`, `number` | The IEEE width (16, 32 or 64) and the value of a floating event.
+| `data`, `partial` | The borrowed payload of text, bytes, a decimal spelling, an extension or a native value; `partial` marks a fragment that more fragments follow.
+| `count` | The declared element or pair count of a container, or the total length of a string, when known.
+| `subtype` | An extension or native type code, a binary subtype, or an integer's width code.
+| `offset` | The 64-bit byte offset in the producer's input, also on 32-bit targets.
+| `non_preferred` | The source head cannot be reproduced faithfully by the generic bridge.
+|===
+
+A value without a generic model is a `native` event carrying the format's type code and
+encoding, so native events keep full fidelity in every format. `make_integer`, `make_unsigned`,
+`make_text` and `make_bytes` build events, and `to_integer<T>(event)` converts an integer event
+with an exact range check.
+
+Every cursor follows one contract, `wire::event_cursor`:
+
+* it is primed by its constructor: unless `done()`, `current()` is the first event;
+* `current()` stays valid until `next` or `skip`, and borrows only the cursor's stable input;
+* `next(ec)` advances by one event; exhaustion makes `done()` true with no error;
+* the first failure is sticky.
+
+A cursor over recorded events is enough for the examples:
+
+[source,cpp]
+----
+include::{examples}/pump.cpp[tag=cursor,indent=0]
+----
+
+`wire::drive(cursor, visitor, ec)` delivers each event once. A visitor returning `flow::stop`
+consumed the event: `drive` advances past it and returns `stopped`, and the next call resumes
+with the following event.
+
+A typed reader stops after one root. If another root follows, pass a new
+reader to `drive`. Reusing the completed reader reports `invalid_state`
+and leaves the cursor on the next root. After an exception while constructing
+a temporary root or a mapped value, discard the failed reader. A fresh reader
+can reuse the destination with a new input.
+
+[source,cpp]
+----
+include::{examples}/pump.cpp[tag=stop,indent=0]
+----
+
+`flow::skip` on a begin event consumes the whole subtree without delivering it, with the
+cursor's own `skip` when it has one:
+
+[source,cpp]
+----
+include::{examples}/pump.cpp[tag=skip,indent=0]
+----
+
+A visitor error stops the pump and leaves the cursor on the rejected event:
+
+[source,cpp]
+----
+include::{examples}/pump.cpp[tag=reject,indent=0]
+----
+
+[listing]
+----
+include::{examples}/pump.expected[]
+----
+
+`wire::position_tracker` computes positions and depths for cursors that do not know whether a
+value is a key, as in CBOR and MessagePack, whose maps alternate keys and values. A key keeps
+its kind, so an integer key is never presented as text.
+
+When the cursor has a sticky `error()`, `drive` reports it as `failed` even if
+priming already made `done()` true. For cursors without that accessor, check
+the constructor's error code before pumping.
+
+[#wire-typed-input]
+== Typed input
+
+`wire::typed_reader<T, Binding>` is a visitor that fills a destination from events without an
+index. Driven by a format's cursor, it is that format's direct typed parsing:
+
+[source,cpp]
+----
+include::{examples}/typed_input.cpp[tag=read,indent=0]
+----
+
+Text arrives in fragments when a producer's input ends inside a string; the reader joins them,
+whatever the split:
+
+[source,cpp]
+----
+include::{examples}/typed_input.cpp[tag=fragments,indent=0]
+----
+
+Integers convert exactly: a value outside the destination is `integer_overflow`, distinct from
+`type_mismatch`, also for decimal spellings beyond 64 bits. A record root is staged and
+assigned only when complete:
+
+[source,cpp]
+----
+include::{examples}/typed_input.cpp[tag=entry,indent=0]
+----
+
+[source,cpp]
+----
+include::{examples}/typed_input.cpp[tag=errors,indent=0]
+----
+
+[listing]
+----
+include::{examples}/typed_input.expected[]
+----
+
+The reader returns `flow::stop` after the event that completes the root, so `drive` reports
+`stopped` and leaves what follows the root in the cursor. An event after completion is
+`invalid_state`.
+
+The reader matches a complete record key directly against the borrowed bytes during
+the callback. It saves only the member index. A split key uses fixed storage for
+the longest declared name and one extra byte to signal overflow. A binding can
+validate every fragment, including any suffix beyond that limit. A key longer than
+every declared name is unknown. The caller can recycle the input after each callback.
+
+The default reader clears a root sequence or map at the first event and publishes
+each new element or entry once it is complete.
+
+With `typed_reader<T, Binding, true>` the destination can retain its allocator,
+member buffers and addressable vector elements. Success discards any unused suffix.
+Maps keep their allocator and rebuild their entries. Pending keys, mapped values and
+sequence elements use the destination allocator when their constructors support it.
+A failure can leave fields or elements partially updated alongside an old suffix.
+Check the result before using the decoded value. A failed destination remains valid
+for destruction or reuse. The default reader retains staged record publication.
+
+A stateful leaf supplies `leaf_state<T>` and `accept_leaf(state, out, event, ec)`.
+State spans the fragments of one value and is discarded on completion.
+A leaf converts with the binding's `accept_leaf(out, event, ec)` when it declares one, else:
+
+[cols="1,3",options="header"]
+|===
+| Destination | Accepted events
+| `bool` | `boolean`.
+| Integral types | `integer`, range checked; `decimal`, parsed (`-0` is zero for unsigned types; spellings longer than 48 characters are `integer_overflow`).
+| `float` | `floating` whose value converts exactly; any NaN converts.
+| Other floating types | `floating`.
+| `std::string` | `text`, and also `bytes` when the binding sets `strings_accept_bytes`; a binding may refuse text with `strings_accept_text = false`.
+| `std::vector<std::byte>` | `bytes`.
+|===
+
+A binding may also set `record_key_kind`, the event kind of its record keys (`text` by
+default).

@@ -1,0 +1,35 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+[#wire-comparison]
+== Relation to Serde, jsoncons and Boost.JSON
+
+Wire resembles these designs in its interfaces; it reuses Boost implementations only where they
+are public:
+
+* Serde separates the data model from formats and lets formats ask for the shape they need.
+  Wire keeps that split (bindings, schema) but adds what Serde does not provide: indexed views,
+  resumable byte parsers and pull serializers. No format must implement a deserialize-any.
+* jsoncons offers visitors, pull cursors and encoders over a virtual visitor and a JSON-shaped
+  event set. Wire's visitors and cursors are static, events are a projection with native events
+  kept per format, and typed traits never materialize a temporary document.
+* Boost.JSON's `basic_parser` handler style and its pull `serializer` (`reset`, `read`, `done`)
+  shaped the formats' push parsers and `wire::basic_serializer`. Boost.JSON's grammar and
+  `value` storage are not used. Wire uses Boost.Describe, Boost.Mp11, Boost.Variant2,
+  Boost.Container, Boost.Compat, Boost.Charconv and Boost.System directly, in their header-only
+  parts.
+
+[#wire-limitations]
+== Limitations
+
+* Optional members, variants, tuples and described bases are not mapped automatically; use a
+  format's events or views, or a custom cursor.
+* Record keys are strings. Formats with other key kinds map them in dynamic maps only.
+* Generic events cost a projection per event on cross-format paths; format-native paths are
+  unaffected.
+* Generic events carry values, not encodings: forwarding normalizes a non-minimal integer head,
+  and a container's optimized layout, to the target's own form.
+* The requests listed in <<wire-format-changes>> are open.

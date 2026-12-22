@@ -1,0 +1,28 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+[appendix]
+[#wire-changelog]
+== Changelog
+
+Changes to wire in each version of webcpp, newest first. The unreleased
+section describes changes for the next version of the collection.
+
+[#wire-changelog-unreleased]
+=== Unreleased
+
+// tag::unreleased[]
+* Added the shared schema, key orders, destination checks, output traversal and projection.
+* Added generic events, cursors, typed input, sinks, the pull serializer and the bridge.
+* Added the guide, numbered guarantees, compiled examples and capacity checks for groups of writes to span and counting sinks.
+* Added stateful input, storage reuse, name validation, source constraints and a record header hook.
+* Added 64-bit offsets, sticky cursor errors, lazy key diagnostics, definite string fragments and container subtypes.
+* Changed the event bridge to reject non-preferred heads it could not reproduce.
+* Fixed premature completion after a refused first operation and prevented retries after a serializer planning exception.
+* Fixed publication of a missing or previously published element when reusing a vector destination.
+* Changed record key lookup to borrow complete names and copy only fragments.
+* Fixed termination when a memory resource refused storage for a nested PMR vector with checked MSVC iterators.
+// end::unreleased[]

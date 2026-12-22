@@ -1,0 +1,160 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+[#wire-errors]
+== Errors
+
+Wire reports shared conditions through the binding's `error(errc)`, so each format keeps its
+documented codes: Bencode reports a missing key as `conversion_failed`, CBOR an integer overflow
+as `number_out_of_range`. Conditions a format has no code for use the `webcpp.wire` category,
+whose messages are the enumerators' names:
+
+[cols="1,3",options="header"]
+|===
+| `wire::errc` | Meaning
+| `type_mismatch` | The encoded kind cannot initialize the destination type.
+| `integer_overflow` | An integer is outside the destination's range.
+| `missing_field` | A closed record lacks a required key.
+| `unknown_field` | A closed record has a key it does not describe.
+| `duplicate_key` | A record or map repeats a key.
+| `sink_rejected` | The destination refused a complete element or entry.
+| `unsupported_value` | A legal value has no lossless representation in the target.
+| `invalid_text` | Text is not valid in the required encoding.
+| `invalid_state` | An operation is invalid in the object's state.
+| `insufficient_buffer` | The output storage cannot hold the next step.
+| `output_limit_exceeded` | The output would exceed a configured or representable size.
+| `unordered_keys` | Map keys violate the profile's order.
+| `incomplete` | The input ended inside a value.
+| `stopped` | A consumer stopped on purpose.
+| `unsupported_shape` | The source shape cannot be expressed by the format.
+|===
+
+The values are stable. Wire's algorithms report failures through error codes and never throw
+for them. Allocation failures and exceptions from the application's types and iterators
+propagate; the only throwing overloads, `basic_serializer::read(data, n)` and
+`read(array)`, exist only when `WEBCPP_WIRE_NO_EXCEPTIONS` is not defined, which follows
+`WEBCPP_HAS_EXCEPTIONS` of the superproject's configuration unless the application defines it.
+
+[#wire-resources]
+== Limits and resources
+
+Wire allocates only where this table says, and never in proportion to the input except in the
+destination the application chose:
+
+[cols="1,3",options="header"]
+|===
+| Part | Storage
+| Schema | Keys, permutations and lookups are computed at compile time.
+| Output traversal | One state per open container, the state of the active record member, and an array of entry pointers per open dynamic map (O(n) pointers, allocated).
+| Pull serializer | One `wire::packet` on the heap: 64 inline bytes, an overflow buffer bounded by the largest encoder operation, and borrowed payload segments. The bound traversal and the plan are held in type-erased functions, on the heap when they exceed the functions' inline storage.
+| Projection | The destination's own storage, and one staged element or entry per open container. A count read from the input reserves at most 1 MiB of elements unless the binding validated it.
+| Typed input | The destination's own storage and one staged element or entry per open container. Record keys are matched in an array sized to the longest described key; a decimal spelling is held in 48 characters, and a longer one is `integer_overflow`.
+| `position_tracker` | Inline storage for 16 open containers, then the heap.
+|===
+
+The depth of the recursion in output, projection and typed input is bounded by the nesting of
+the application's types, never by the input, since a type that contains itself is rejected.
+Skipping an unknown value in typed input counts its depth without recursion. Input limits
+(depth, sizes, counts) belong to each format's parser and views, which enforce them before Wire
+sees an event or a node.
+
+When a destination supplies an allocator, Wire uses it to construct compatible
+pending elements. A new element can still allocate even if the outer vector
+has capacity. With checked MSVC iterators, Wire first requests and releases
+one proxy-sized block before staging a PMR vector with a polymorphic
+allocator. For elements that support default construction
+with the selected allocator it constructs a vector of size zero using
+the count overload. A refusal of the probe or of the actual
+proxy can then reach the caller's allocation error handler on MSVC 14.5.
+Reusing an existing row skips construction and the probe.
+
+A monotonic resource may retain the probe bytes. Other nested containers
+and vectors with elements that cannot be default-initialized can still use
+a `noexcept` constructor. Refusal inside that constructor or a `noexcept`
+move can terminate the process. Without exceptions, provide enough storage
+for every element and its bookkeeping.
+
+[#wire-guarantees]
+== Guarantees
+
+. [[wire-invariant-1]]No Wire header includes a concrete format, a document model, Boost.JSON, a transport, a file system or a browser runtime.
+. [[wire-invariant-2]]A member's key is the format's override, else `wire::field_name`, else the described identifier, and an empty name or a name with zero bytes keeps its meaning.
+. [[wire-invariant-3]]Two members that resolve to the same key make the record ineligible, so no overload accepts it.
+. [[wire-invariant-4]]Every key order of a record is a permutation computed at compile time, and writing a record never sorts its keys.
+. [[wire-invariant-5]]An output traversal submits exactly one writer operation per successful call, and the next call submits a refused operation again.
+. [[wire-invariant-6]]A closed record reports missing, unknown and repeated keys as errors, and skips unknown keys only under `unknown_keys::ignore`.
+. [[wire-invariant-7]]The default reader and projection publish complete records or scalars. Explicit storage reuse permits partial updates after dispatch.
+. [[wire-invariant-8]]A destination that refuses a complete element or entry produces an error, never a success.
+. [[wire-invariant-9]]An integer that does not fit its destination is `integer_overflow`, distinct from `type_mismatch`.
+. [[wire-invariant-10]]`drive` delivers every event exactly once, also across stops and resumes.
+. [[wire-invariant-11]]Typed input accepts text split into fragments at any byte.
+. [[wire-invariant-12]]The pull serializer's output equals the complete output for every buffer size, and its first failure persists until `reset`.
+. [[wire-invariant-13]]`forward` writes nothing for an event the writer cannot represent, and reports it as an error.
+. [[wire-invariant-14]]Projection reserves at most 1 MiB of elements for a count read from the input, unless the binding validated that count.
+
+[#wire-testing]
+== Testing
+
+[#wire-testing-applications]
+=== Test a format or an application
+
+A format built on Wire tests its binding through every path with one schema, as the
+conformance suite does: the exact bytes of the complete output; the same values back through
+its direct typed parsing, its views with projection and its cursor with `wire::typed_reader`;
+its pull serializer read with buffers of 1, 2, 3, 7 and 4096 bytes and reused for a second
+object; its own codes for a missing, an unknown and a repeated key and for integer overflow;
+a destination that refuses an element; and forwarding into its encoder, lossless for canonical
+input and refused for a value it cannot represent. Split every string at every byte and
+truncate every small document at every byte. An application tests its records the same way
+through the format it uses; a recorded cursor, as in the examples, feeds `typed_reader` without
+any format.
+
+[#wire-testing-library]
+=== How Wire is tested
+
+The core tests use toy bindings only, so they build without any format:
+
+* `test/schema.cpp`: name precedence, collisions, permutations and lookup, embedded zeroes
+  and empty names, and the rejection of private members, cycles and unsupported leaves
+  (<<wire-invariant-2,guarantee 2>> to <<wire-invariant-4,guarantee 4>>);
+* `test/events.cpp`: typed input at every split of every text event, closed records and
+  overflow, the pump with stop, resume and skip, positions, the pull serializer with buffers of
+  1, 2, 3, 7 and 4096 bytes and reuse, and the bridge (<<wire-invariant-6,guarantee 6>>,
+  <<wire-invariant-7,guarantee 7>>, <<wire-invariant-9,guarantee 9>> to <<wire-invariant-13,guarantee 13>>);
+* `test/input_contracts.cpp` uses scripted cursors and destinations to check
+  failure precedence, retry of fragment events, insertion responses and the next
+  root after completion. It also interrupts construction of a root and a mapped value.
+* `test/output_contracts.cpp` refuses each operation in turn, checks that the
+  next call repeats that exact operation and verifies move-only results,
+  serializer reset, partial reads, patch bounds and capacity checks on a\n  partially filled span and a counter near its limit. A planner interrupted after
+  modifying its encoder must stay inactive until reset.
+* `test/hardening.cpp`: the eligibility rules, empty records, unknown keys on canonical
+  views, a hostile size hint and a throwing serializer step (<<wire-invariant-12,guarantee 12>>,
+  <<wire-invariant-14,guarantee 14>>);
+* every header compiled alone, and the include boundaries checked by the lint
+  (<<wire-invariant-1,guarantee 1>>);
+* the {n-examples} examples of this page, whose output B2 compares with their `.expected`
+  files on every build (<<wire-invariant-5,guarantee 5>> and <<wire-invariant-8,guarantee 8>> among them).
+
+`test/conformance` runs one schema through Bencode, CBOR, MessagePack, BSON, UBJSON and CSV:
+exact bytes, every typed path, the pull serializer one byte at a time, each format's key order
+and error codes, one key-printing visitor over five cursors, bridges between formats, and one
+program per format that links only that format and Wire. It needs those libraries; the core
+does not. Each format's own tests add a Boost.MultiIndex destination whose unique index refuses
+a duplicate (<<wire-invariant-8,guarantee 8>>).
+
+Every program runs on the targets its Jamfile declares, native, Emscripten, WASIp2 and WASIp3,
+with exceptions enabled and disabled. From the superproject root:
+
+[source,bash]
+----
+b2 exception-handling=on,off libs/wire/test libs/wire/example
+b2 exception-handling=on,off libs/wire/test/conformance
+b2 libs/wire/doc
+----
+
+The collection's published target matrix is at https://webcpporg.github.io/report/. Treat a
+missing result as unverified.

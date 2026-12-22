@@ -1,0 +1,367 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+#ifndef WEBCPP_WIRE_OUTPUT_HPP
+#define WEBCPP_WIRE_OUTPUT_HPP
+
+#include <webcpp/wire/config.hpp>
+
+#include <webcpp/wire/error.hpp>
+#include <webcpp/wire/schema.hpp>
+
+#include <boost/container/vector.hpp>
+#include <boost/mp11.hpp>
+#include <boost/variant2/variant.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <ranges>
+#include <type_traits>
+#include <utility>
+
+namespace webcpp::wire {
+
+/** The record key order a writer selects, declaration order by default.
+    @tparam W Structural writer type, which may declare `record_order()`.
+    @param w Structural writer.
+    @return The policy for the current output.
+*/
+template <class W>
+[[nodiscard]] key_order record_order_of(W const& w) noexcept {
+    if constexpr (requires {
+                      { w.record_order() } -> std::convertible_to<key_order>;
+                  }) {
+        return w.record_order();
+    } else {
+        return key_order::declaration;
+    }
+}
+
+namespace detail {
+
+/** A writer that orders dynamic map keys with its own comparator. */
+template <class W, class K>
+concept sorting_writer = requires(W const& w, K const& a, K const& b) {
+    { w.map_key_less(a, b) } -> std::convertible_to<bool>;
+};
+
+/** Whether a writer sorts the keys of dynamic maps: it may declare when it does. */
+template <class W, class K>
+bool sorts_map_keys(W const& w) {
+    if constexpr (!sorting_writer<W, K>) {
+        return false;
+    } else if constexpr (requires {
+                             { w.sort_map_keys() } -> std::convertible_to<bool>;
+                         }) {
+        return w.sort_map_keys();
+    } else {
+        return true;
+    }
+}
+
+/** The size of a sized range, nullopt for another. */
+template <class R>
+std::optional<std::size_t> size_hint(R const& r) {
+    if constexpr (std::ranges::sized_range<R const>) {
+        return static_cast<std::size_t>(std::ranges::size(r));
+    } else {
+        return std::nullopt;
+    }
+}
+
+template <class T, class B>
+struct output_state;
+
+/** Hold the traversal state of the active member of a record only. */
+template <class T, class B>
+class member_state {
+    template <class D>
+    using state = output_state<std::remove_cvref_t<decltype(std::declval<T&>().*D::pointer)>, B>;
+    using types = boost::mp11::mp_unique<boost::mp11::mp_transform<state, public_members<T>>>;
+    boost::mp11::mp_rename<boost::mp11::mp_push_front<types, boost::variant2::monostate>,
+                           boost::variant2::variant>
+        active_;
+
+public:
+    /** The state of a member of type M, replacing the state of another member. */
+    template <class M>
+    output_state<M, B>& get() {
+        if (auto* current = boost::variant2::get_if<output_state<M, B>>(&active_)) {
+            return *current;
+        }
+        return active_.template emplace<output_state<M, B>>();
+    }
+
+    /** Drop the state of the member that completed. */
+    void finish() { active_.template emplace<0>(); }
+};
+
+/** Run a continuation when a writer accepted an operation, and return the writer's result.
+
+    The result is a parameter, so returning it moves it, whatever its type.
+    @param status The writer's result, contextually convertible to bool.
+    @param then Continuation run only when status reports success.
+    @return status.
+*/
+template <class S, class F>
+S on_success(S status, F&& then) {
+    if (status) {
+        std::forward<F>(then)();
+    }
+    return status;
+}
+
+/** A scalar leaf is submitted in a single step. */
+template <class T, class B>
+struct output_state {
+    /** Whether a submitted leaf left work: never. */
+    [[nodiscard]] bool active() const noexcept { return false; }
+
+    /** Submit the leaf. */
+    template <class W>
+    auto operator()(T const& value, W& w) {
+        return w.leaf(value);
+    }
+};
+
+/** Keep one iterator and the state of the current element. */
+template <class T, class B>
+    requires sequence_for<T, B>
+struct output_state<T, B> {
+    /** The current element, engaged between the begin and the end operations. */
+    std::optional<std::ranges::iterator_t<T const>> position;
+    /** The state of the current element. */
+    [[no_unique_address]] output_state<std::ranges::range_value_t<T const>, B> child;
+
+    /** Whether the sequence is open. */
+    [[nodiscard]] bool active() const noexcept { return position.has_value(); }
+
+    /** Submit the next operation of the sequence. */
+    template <class W>
+    auto operator()(T const& items, W& w) {
+        if (!position) {
+            return on_success(w.begin_sequence(size_hint(items)),
+                              [&] { position.emplace(std::ranges::begin(items)); });
+        }
+        if (*position == std::ranges::end(items)) {
+            return on_success(w.end_sequence(), [&] { position.reset(); });
+        }
+        return on_success(child(**position, w), [&] {
+            if (!child.active()) {
+                ++*position;
+            }
+        });
+    }
+};
+
+/** Borrow stable entries, ordering their addresses only when the writer asks. */
+template <class T, class B>
+    requires map_for<T, B>
+struct output_state<T, B> {
+    /** The entry type of the map. */
+    using entry = std::ranges::range_value_t<T const>;
+    /** Borrowed entries in output order. */
+    boost::container::vector<entry const*> order;
+    /** The position of the current entry in order. */
+    std::size_t index{};
+    /** What the map submits next. */
+    enum class step {
+        /** The begin operation. */
+        start,
+        /** The key of the current entry, or the end operation. */
+        key,
+        /** The value of the current entry. */
+        value,
+    };
+    /** The current step. */
+    step state{};
+    /** The state of the current value. */
+    [[no_unique_address]] output_state<typename T::mapped_type, B> child;
+
+    /** Whether the map is open. */
+    [[nodiscard]] bool active() const noexcept { return state != step::start; }
+
+    /** Submit the next operation of the map. */
+    template <class W>
+    auto operator()(T const& items, W& w) {
+        if (!active()) {
+            return on_success(w.begin_map(size_hint(items)), [&] { collect(items, w); });
+        }
+        if (index == order.size()) {
+            return on_success(w.end_map(), [&] {
+                order.clear();
+                state = step::start;
+            });
+        }
+        auto const& item = *order[index];
+        if (state == step::key) {
+            return on_success(w.map_key(item.first), [&] { state = step::value; });
+        }
+        return on_success(child(item.second, w), [&] {
+            if (!child.active()) {
+                ++index;
+                state = step::key;
+            }
+        });
+    }
+
+private:
+    // Borrow every entry, in the writer's order when it sorts keys, and expect the first key.
+    template <class W>
+    void collect(T const& items, W& w) {
+        using key_type = T::key_type;
+        order.clear();
+        if constexpr (std::ranges::sized_range<T const>) {
+            order.reserve(std::ranges::size(items));
+        }
+        for (auto const& item : items) {
+            order.push_back(std::addressof(item));
+        }
+        if constexpr (sorting_writer<W, key_type>) {
+            if (sorts_map_keys<W, key_type>(w)) {
+                auto const less = [&w](entry const* a, entry const* b) {
+                    return w.map_key_less(a->first, b->first);
+                };
+                if (!std::is_sorted(order.begin(), order.end(), less)) {
+                    std::sort(order.begin(), order.end(), less);
+                }
+            }
+        }
+        index = 0;
+        state = step::key;
+    }
+};
+
+/** Visit members in the selected precomputed order, holding one member state. */
+template <class T, class B>
+    requires record_for<T, B>
+struct output_state<T, B> {
+    /** The record's schema under the binding. */
+    using layout = record_schema<T, B>;
+    /** The state of the active member. */
+    member_state<T, B> child;
+    /** The permutation of the writer's key order. */
+    std::array<std::size_t, layout::count> const* order{};
+    /** The position of the current member in order. */
+    std::size_t index{};
+    /** What the record submits next. */
+    enum class step {
+        /** The begin operation. */
+        start,
+        /** The key of the current member, or the end operation. */
+        key,
+        /** The value of the current member. */
+        value,
+    };
+    /** The current step. */
+    step state{};
+
+    /** Whether the record is open. */
+    [[nodiscard]] bool active() const noexcept { return state != step::start; }
+
+    /** Submit the next operation of the record. */
+    template <class W>
+    auto operator()(T const& item, W& w) {
+        if (!active()) {
+            auto const begin = [&] {
+                if constexpr (requires { w.begin_record(layout::count, layout::declared); }) {
+                    return w.begin_record(layout::count, layout::declared);
+                } else {
+                    return w.begin_record(layout::count);
+                }
+            };
+            return on_success(begin(), [&] {
+                order = &layout::permutation(record_order_of(w));
+                index = 0;
+                state = step::key;
+            });
+        }
+        if (index == layout::count) {
+            return on_success(w.end_record(), [&] { state = step::start; });
+        }
+        if constexpr (layout::count == 0) {
+            std::unreachable();  // index == count was handled above
+        } else {
+            auto const member = (*order)[index];
+            if (state == step::key) {
+                return on_success(w.field(layout::declared[member]), [&] { state = step::value; });
+            }
+            return layout::visit(item, member, [&](auto const& field) {
+                using field_type = std::remove_cvref_t<decltype(field)>;
+                auto& cursor = child.template get<field_type>();
+                return on_success(cursor(field, w), [&] {
+                    if (!cursor.active()) {
+                        child.finish();
+                        ++index;
+                        state = step::key;
+                    }
+                });
+            });
+        }
+    }
+};
+
+}  // namespace detail
+
+/** A resumable output traversal of one borrowed application value.
+
+    Each successful call submits exactly one operation to the writer: a
+    container boundary, a record field key, a map key or a leaf. A failed
+    call leaves the traversal where it was, so the caller can stop. Record
+    keys follow the writer's precomputed order. Map entries follow source
+    iteration, or the writer's comparator when it sorts keys, using O(n)
+    borrowed pointers. No step builds a document or a textual intermediate.
+
+    Keep the source and every referenced element alive and unchanged until
+    the traversal finishes or is abandoned. Allocation and iterator
+    exceptions propagate.
+
+    A writer can accept `begin_record(count, keys)` to see the resolved names
+    in declaration order, with static storage duration, before any fields.
+    Otherwise the traversal uses `begin_record(count)`. The remaining operations
+    `field(key)`, `end_record()`,
+    `begin_sequence(size)`, `end_sequence()`, `begin_map(size)`, `end_map()`,
+    `map_key(key)` and `leaf(value)` return one result type contextually
+    convertible to bool. Optional `record_order()`, `map_key_less(a, b)` and
+    `sort_map_keys()` select the order.
+    @tparam T Supported source type.
+    @tparam B Format binding.
+    @see "Output traversal"
+*/
+template <class T, class B>
+    requires source_for<T, B>
+class output_traversal {
+    T const* source_;
+    detail::output_state<T, B> state_{};
+    bool started_{};
+
+public:
+    /** Bind a stable source.
+        @param source Root value, kept alive and unchanged during traversal.
+    */
+    explicit output_traversal(T const& source) noexcept : source_(std::addressof(source)) {}
+
+    /** Submit the next operation.
+        @tparam W Structural writer type.
+        @param w Structural writer.
+        @return The writer's result for the submitted operation.
+    */
+    template <class W>
+    auto operator()(W& w) {
+        return detail::on_success(state_(*source_, w), [&] { started_ = true; });
+    }
+
+    /** Whether the root has been delivered completely.
+        @return True after the last operation of the root succeeded.
+    */
+    [[nodiscard]] bool done() const noexcept { return started_ && !state_.active(); }
+};
+
+}  // namespace webcpp::wire
+
+#endif  // WEBCPP_WIRE_OUTPUT_HPP

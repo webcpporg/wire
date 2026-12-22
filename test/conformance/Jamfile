@@ -1,0 +1,51 @@
+# Copyright (c) 2026 WebCpp.org
+#
+# Distributed under the Boost Software License, Version 1.0. (See
+# accompanying file LICENSE_1_0.txt or copy at
+# https://www.boost.org/LICENSE_1_0.txt)
+
+# Cross-format conformance: one application schema through every format.
+# This suite depends on the formats; the Wire core and its own tests do not.
+# Each program names its format components and any optional adapters.
+
+import webcpp ;
+
+project : requirements <library>/webcpp/wire//wire ;
+webcpp.targets native emscripten wasip2 wasip3 ;
+
+webcpp.run milestone : milestone.cpp
+    : <library>/webcpp/data_formats//bencode_codecs <library>/webcpp/data_formats//cbor_wire
+      <library>/webcpp/data_formats//cbor_codecs ;
+
+# One program per format: bytes, typed paths, serializer, order, errors.
+webcpp.run bencode : bencode.cpp : <library>/webcpp/data_formats//bencode_codecs ;
+webcpp.run cbor : cbor.cpp
+    : <library>/webcpp/data_formats//cbor_wire <library>/webcpp/data_formats//cbor_codecs ;
+webcpp.run message_pack : message_pack.cpp
+    : <library>/webcpp/data_formats//message_pack_codecs ;
+webcpp.run bson : bson.cpp : <library>/webcpp/data_formats//bson_codecs ;
+webcpp.run ubjson : ubjson.cpp : <library>/webcpp/data_formats//ubjson_codecs ;
+webcpp.run csv : csv.cpp : <library>/webcpp/data_formats//csv_codecs ;
+webcpp.compile-fail csv_nested : csv_nested.cpp : <library>/webcpp/data_formats//csv_codecs ;
+
+# Generic algorithms over every cursor, and encoders used as visitors.
+webcpp.run cursors : cursors.cpp
+    : <library>/webcpp/data_formats//bencode_codecs <library>/webcpp/data_formats//bson_codecs
+      <library>/webcpp/data_formats//cbor_wire <library>/webcpp/data_formats//csv_codecs
+      <library>/webcpp/data_formats//message_pack_codecs
+      <library>/webcpp/data_formats//ubjson_codecs ;
+webcpp.run bridge : bridge.cpp
+    : <library>/webcpp/data_formats//bencode <library>/webcpp/data_formats//bson
+      <library>/webcpp/data_formats//cbor_wire <library>/webcpp/data_formats//message_pack
+      <library>/webcpp/data_formats//ubjson ;
+
+# Dependency isolation: each program links one format and Wire only.
+webcpp.run isolation_bencode : isolation_bencode.cpp
+    : <library>/webcpp/data_formats//bencode ;
+webcpp.run isolation_cbor : isolation_cbor.cpp : <library>/webcpp/data_formats//cbor_wire ;
+webcpp.run isolation_message_pack : isolation_message_pack.cpp
+    : <library>/webcpp/data_formats//message_pack ;
+webcpp.run isolation_bson : isolation_bson.cpp : <library>/webcpp/data_formats//bson ;
+webcpp.run isolation_ubjson : isolation_ubjson.cpp
+    : <library>/webcpp/data_formats//ubjson ;
+webcpp.run isolation_csv : isolation_csv.cpp : <library>/webcpp/data_formats//csv ;

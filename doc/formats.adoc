@@ -1,0 +1,142 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+[#wire-new-format]
+== Adding a format
+
+The six components of `webcpp::data_formats` use independent bindings. A new format can
+live there or in a separate library. Keep its grammar and all dependencies on its side of
+the boundary. A complete implementation provides the following parts.
+
+. a resumable machine that returns after at most one native event per step, shared by its push
+  parser, its cursor, its index builder and its typed parsing;
+. native views over stable input and a validating encoder;
+. a binding: leaves, map keys, error translation, projection callbacks and a structural writer;
+. the mapping of its native events to `wire::event`, and an event writer for `wire::forward`;
+. a format description for `wire::basic_serializer`;
+. its programs in `test/conformance`, which run one schema through every format.
+
+[#wire-binding-contract]
+=== The binding at a glance
+
+A binding is a class of static members; Wire detects the optional ones with `requires`, so a
+format declares only what it needs.
+
+[cols="2,1,3",options="header"]
+|===
+| Member | Used by | Meaning
+| `leaf<T>` | all | Required. True for the scalar types the format converts directly.
+| `map_key<K>` | all | True for the key types of dynamic maps; none by default.
+| `override_name<&T::m>` | schema | The format's own key for a member; a null view keeps the shared one.
+| `allow_empty_records` | schema | False to refuse records without members.
+| `error(errc)` | all | The format's code for a shared condition; the `webcpp.wire` code otherwise.
+| `each_element`, `each_entry`, `record_key`, `read_key`, `read_leaf` | projection | Navigation of the format's view nodes (see <<wire-projection>>).
+| `canonical_record_order`, `entry_count`, `element_count`, `validated_counts` | projection | Positional record matching for strict views, and sequence reservation.
+| `accept_leaf(out, event, ec)` | typed input | Replaces the generic leaf conversion.
+| `strings_accept_text`, `strings_accept_bytes`, `record_key_kind` | typed input | Which string events fill a `std::string`, and the kind of record keys.
+|===
+
+The structural writer (<<wire-output>>), the event writer (<<wire-bridge>>) and the format
+description (<<wire-serializer>>) are the format's other adapters. The core tests and the
+examples of this page implement each of them for a toy format in a few dozen lines.
+
+[#wire-format-sizes]
+=== Historical sizes before consolidation
+
+The six formats were built or rebuilt on Wire in December 2026. The table counts the lines of
+each library's public headers, `include/`, split by role: the Wire binding (the headers under
+`adapters/`, for CBOR only `adapters/wire.hpp` and `adapters/wire/`, plus `wire_cursor.hpp` and
+a `serializer.hpp` that describes the format to `wire::basic_serializer`), the optional Codecs
+header, and the native layer (everything else: machine, parser, cursor, views, encoder, events,
+options and errors). Each cell is physical lines / lines of code, which leave out blank lines
+and comments. Bencode and CBOR are counted before and after Wire.
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Library and revision | Native layer | Wire binding | Codecs | Headers
+| Bencode before Wire (proposals `e150b5c`) | 3,867 / 2,389 | 1,192 / 792 (its own typed adapters) | 152 / 94 | 25
+| Bencode on Wire (proposals `1bbded7`) | 4,408 / 2,719 | 1,456 / 851 | 152 / 94 | 27
+| CBOR before Wire (cbor `6b8ab42`) | 9,788 / 6,921 | none | 221 / 144 | 39
+| CBOR on Wire (cbor `4733b0c`) | 9,833 / 6,941 | 1,830 / 1,111 | 425 / 271 | 48
+| MessagePack (proposals `1bbded7`) | 5,000 / 2,978 | 1,396 / 749 | 186 / 105 | 24
+| BSON (proposals `1bbded7`) | 4,921 / 3,113 | 2,104 / 1,227 | 164 / 95 | 26
+| UBJSON (proposals `1bbded7`) | 4,876 / 3,130 | 1,398 / 709 | 175 / 102 | 26
+| CSV (proposals `1bbded7`) | 5,350 / 3,244 | 2,308 / 1,339 | 154 / 80 | 33
+| Wire itself (proposals `1bbded7`) | 3,193 / 2,136 | | | 17
+|===
+
+For the four new formats the binding is 18% (UBJSON) to 29% (CSV) of the code in `include/`;
+the rest is the format itself, which no shared layer could write. BSON's and CSV's bindings are
+the largest: BSON's event writer maps every native type, and CSV maps records to tables, by
+header name or by position. CBOR needed 1,111 lines of binding code and changed 20 lines of its
+native layer. Bencode's typed adapters moved to Wire: its binding grew by 59 lines of code
+although it gained a Wire event mapping, while its native layer grew by 330, mostly the pull
+cursor every format now provides. The counts were made with a short script that classifies each
+header by the rules above.
+
+[#wire-format-changes]
+=== What Wire changed for the formats
+
+Building six formats on Wire changed the core in these commits of the proposal:
+
+[cols="3,2,1",options="header"]
+|===
+| Change | Asked by | Commit
+| Eligibility follows the Bencode reference in both directions: default construction, moves, no const or volatile members, clearable maps, checked `push_back` results. | the review of the Bencode and CBOR contracts | `e593baa`
+| Records without members; `unknown_keys::ignore` on canonical views. | the same review | `e593baa`
+| A count read from the input reserves at most 1 MiB of elements unless the binding declares `validated_counts`. | the same review | `e593baa`
+| The serializer reports errors in the binding's domain and unbinds when a step throws. | the same review | `e593baa`
+| Integer parsing uses header-only Charconv, so the core links no compiled Boost library. | the same review | `e593baa`
+| No `+[[no_unique_address]]+` on the decimal buffer of typed input, which crashed Clang 18.1 at `-O0` on arm64. | all six format units | `5d8dcf8`
+| `forward` passes an integer's width code to `integer(negative, argument, subtype)`. | BSON | `5d8dcf8`
+| A decimal `-0` is zero for unsigned destinations. | UBJSON | `5d8dcf8`
+| The headers pass the superproject's lint; three states reachable only after a throwing construction report `invalid_state`. | CSV, then the lint qualification | `02e38c8`
+| The pull format documents that its encoder is move constructible and holds what the plan records. | BSON | this documentation
+|===
+
+=== Selecting optional hooks
+
+The core discovers these operations at compile time. A binding only needs the hooks
+for its own domain. Complete conversions belong in an optional Codecs adapter.
+Keep Wire free of registration lists and dependencies on the formats or on Codecs.
+
+[cols="2,3",options="header"]
+|===
+| Need | Integration
+| Per-value state | Define `leaf_state<T>` and `accept_leaf(state, out, event, ec)`. A fresh state accompanies each leaf. Return `pending` until complete. MessagePack checks the entire string once. UBJSON delivers blocks from an optimized byte array.
+| Record key input | Deliver a complete key as one borrowed event when available. Set `partial` on each nonfinal fragment. A binding that checks text across fragments supplies `key_state` with `feed` and `finish`. The reader also validates keys it will ignore.
+| Field names before values | Accept `begin_record(count, keys)` on the structural writer. The array has static lifetime and contains the resolved names in declaration order. A later field operation follows the selected permutation. CSV can emit a header without visiting values.
+| Long streams | Store the producer's absolute position in `event::offset` as a 64-bit unsigned byte count, even on a 32-bit host.
+| Priming errors | Provide a sticky `error()` accessor. The pump checks it even if `done()` is true before the first event.
+| Lazy name errors | Implement `record_key(key, ec)` so malformed input keeps its format error. Returning no name with a clear code denotes the wrong key kind. A streaming validator in `key_state` can check all name fragments with `feed` and `finish`.
+| String fragments | Give an event writer a `wire::fragment_state fragments{}` member and `fragment(event, first)`. Supply one definite total and finish on the last part. Consume each event during the callback. A sink that defers delivery must copy transient data before returning.
+| Bounded output | Validate local limits before publishing bytes. Use `wire::check_capacity` before sending a header and its payload as two writes to a fixed sink. Preserve earlier accepted calls on refusal.
+| Optimized containers | Supply `begin_array(count, subtype)` or `begin_map(count, subtype)` to preserve the source's value marker. UBJSON uses the marker while other writers can accept just the count.
+| Source restrictions | Set `sized_ranges_only` on an output binding for counted sequences and maps. A pull format can narrow `reset` further with `source<T>`, for example to require a document root.
+| Name restrictions | Provide a constexpr `valid_name(name)` predicate. The eligibility check applies it to resolved names in nested records. A binding can select the predicate according to its text policy.
+| Encoding fidelity | Mark `non_preferred` when a source head carries a representation the event cannot reproduce. The bridge refuses it before the writer sees it. CBOR marks non-shortest heads.
+|===
+
+Test both a writer with each optional operation and a writer that omits it. Include
+split boundaries, empty containers and malformed inputs. A direct destination that
+can retain storage uses `typed_reader<T, Binding, true>`. Keep the default reader
+when publishing a record only after its final event is required.
+
+[#wire-no-format-list]
+=== Wire names no format
+
+Wire holds no list of formats: no header includes one, no type, macro or branch names one, and
+the core tests use toy bindings. This search over the headers finds only comments that name the
+format a rule comes from, such as "the order of Bencode dictionary keys":
+
+[source,bash]
+----
+grep -rniE 'bencode|cbor|message_?pack|msgpack|bson|ubjson|csv' libs/wire/include
+----
+
+`meta/include-boundaries.json` names the formats only to forbid including them, and the lint
+enforces it. A new format therefore changes nothing in Wire: it adds its component and its
+programs in `test/conformance`.

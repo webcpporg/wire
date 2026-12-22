@@ -1,0 +1,29 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+= wire: The shared layer of data formats for {cpp}
+:toc: left
+:toclevels: 1
+:idprefix:
+:sectanchors:
+:example-caption!:
+:attribute-missing: warn
+
+include::guide.adoc[]
+include::schema.adoc[]
+include::output.adoc[]
+include::input.adoc[]
+include::bridge.adoc[]
+include::formats.adoc[]
+include::quality.adoc[]
+include::comparison.adoc[]
+
+[#reference]
+== Reference
+
+include::{reference}[leveloffset=+1]
+
+include::changelog.adoc[]

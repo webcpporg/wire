@@ -1,0 +1,13 @@
+# Copyright (c) 2026 WebCpp.org
+#
+# Distributed under the Boost Software License, Version 1.0. (See
+# accompanying file LICENSE_1_0.txt or copy at
+# https://www.boost.org/LICENSE_1_0.txt)
+
+project /webcpp/wire ;
+
+# The core: schema, ordering, destinations, traversal, projection, events and
+# streaming contracts. It depends on no concrete format.
+# Integer conversions of Boost.Charconv are header-only: no compiled library
+# is linked.
+alias wire : : : : <include>include <library>/webcpp/config//config <library>/boost//headers ;

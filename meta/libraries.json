@@ -1,0 +1,14 @@
+{
+    "key": "wire",
+    "name": "wire",
+    "authors": [
+        "R"
+    ],
+    "description": "Format-independent schema, ordering, mapping, visitor, cursor and incremental output contracts for WebCPP data formats.",
+    "category": [
+        "Serialization"
+    ],
+    "maintainers": [],
+    "cxxstd": "23",
+    "port-of": null
+}

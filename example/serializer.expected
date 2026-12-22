@@ -1,0 +1,14 @@
+read 7: {"files
+read 7: ":[{"na
+read 7: me":"de
+read 7: mo","le
+read 7: ngth":4
+read 7: 2}],"ta
+read 7: gs":{"k
+read 7: ind":"a
+read 7: rchive"
+read 2: }}
+whole: {"files":[{"name":"demo","length":42}],"tags":{"kind":"archive"}}
+after done: 0 bytes, ok
+reused: {"name":"x","length":1}
+zero capacity: insufficient_buffer

@@ -1,0 +1,186 @@
+// Copyright (c) 2026 WebCpp.org
+//
+// Distributed under the Boost Software License, Version 1.0. (See
+// accompanying file LICENSE_1_0.txt or copy at
+// https://www.boost.org/LICENSE_1_0.txt)
+
+[#wire-output]
+== Output traversal
+
+`wire::output_traversal<T, Binding>` borrows a source and, on each call, submits exactly one
+operation to a _structural writer_, the format's adapter over its encoder. A format's push
+output runs the traversal until it is done; its pull serializer runs it one operation at a
+time between caller reads.
+
+[cols="2,3",options="header"]
+|===
+| Writer operation | Submitted for
+| `begin_record(count)` | a record; `count` is the number of described members
+| `field(key)` | each member, before its value; `key` is the resolved key, a `std::string_view`
+| `end_record()` | the end of a record
+| `begin_sequence(size)` | a sequence; `size` is a `std::optional<std::size_t>`, empty for an unsized range
+| `end_sequence()` | the end of a sequence
+| `begin_map(size)` | a dynamic map; `size` as for a sequence
+| `map_key(key)` | each entry, before its value; `key` is the map's own key, by const reference
+| `end_map()` | the end of a map
+| `leaf(value)` | a leaf, by const reference
+|===
+
+Every operation returns one result type, contextually convertible to bool: true when the
+writer accepted it. A writer may also declare `record_order()`, the `wire::key_order` of its
+records (declaration order by default), and `map_key_less(a, b)` with an optional
+`sort_map_keys()`, to receive the entries of dynamic maps in its own order.
+
+This writer prints each operation, indented by depth. It selects a key order for records and
+sorts the keys of dynamic maps; a budget lets it refuse operations:
+
+[source,cpp]
+----
+include::{examples}/output.cpp[tag=writer,indent=0]
+----
+
+Drive the traversal until `done()` returns true. A writer that refuses
+an operation must leave its output unchanged. Even if the very first
+operation is refused, `done()` stays false and the next call presents
+that operation again.
+
+[source,cpp]
+----
+include::{examples}/output.cpp[tag=traverse,indent=0]
+----
+
+The same record in another key order:
+
+[source,cpp]
+----
+include::{examples}/output.cpp[tag=orders,indent=0]
+----
+
+A refused operation leaves the traversal where it was, so the next call submits it again. A
+pull serializer relies on this when a caller buffer is full:
+
+[source,cpp]
+----
+include::{examples}/output.cpp[tag=resume,indent=0]
+----
+
+The example prints:
+
+[listing]
+----
+include::{examples}/output.expected[]
+----
+
+The `std::unordered_map` of tags comes out in sorted key order because the writer declares
+`map_key_less`: the traversal sorts pointers to the map's entries, and only when they are not
+already in order. Without it, entries follow the map's iteration.
+
+The traversal stores the state of the active record member only, one iterator per open
+sequence and the ordered entry pointers of each open map (O(n) pointers, O(n log n)
+comparisons when unsorted). It never builds a document or a textual intermediate. Keep the
+source and every element it refers to alive and unchanged until the traversal completes.
+Allocation and iterator exceptions propagate.
+
+[#wire-sink-capacity]
+=== Checking a group of writes
+
+A `wire::byte_sink` accepts one span in full or reports an error. An
+encoder often writes a header and a payload separately. If the header
+fits and the payload does not, a caller with fixed storage needs to
+know this before the first write.
+
+`wire::check_capacity(sink, size, ec)` checks the combined size without
+allocating or advancing the sink. Pass a clear error code. A
+`wire::span_sink` reports `insufficient_buffer` when the size exceeds
+`remaining()`. A `wire::count_sink` reports `output_limit_exceeded` when
+the count would overflow. Other destinations are left untouched.
+Check each size against the remaining output budget before adding them.
+
+For example, after writing two bytes into a five-byte span, a one-byte
+header and two-byte payload fit together. A three-byte payload with the
+same header fails the check. The two original bytes, the position and
+all three unused bytes stay unchanged.
+
+The check reserves no storage. An external sink can still accept a
+header and refuse a subsequent payload. Count each successful write
+and stop on the first error. Retrying an entire operation is safe only
+when the writer can guarantee that the refused call made no change.
+
+[#wire-serializer]
+== The pull serializer
+
+`wire::basic_serializer<Format>` turns any format's encoder into a pull serializer in the
+style of Boost.JSON's `serializer`:
+
+* `reset(&source, options)` binds a stable source and writes nothing; a null pointer unbinds;
+* `read(buffer, ec)` writes only produced bytes, may split a token between reads, and returns
+  the filled prefix;
+* a zero-sized buffer while output is pending reports `insufficient_buffer` without progress,
+  and a read after completion succeeds with nothing;
+* the first failure persists until `reset` and invalidates every byte produced before it.
+  If planning or writing raises an exception, the serializer records the binding's
+  `invalid_state`, unbinds the source and propagates the original exception.
+  A further read reports that error without repeating the plan or writing bytes.
+* the throwing overloads `read(data, n)` and `read(array)` exist when exceptions are enabled.
+
+A format describes itself with a few names:
+
+[cols="1,3",options="header"]
+|===
+| Name | Meaning
+| `binding` | The format binding; its `error(errc)` gives the serializer's error codes.
+| `options_type` | The format's output options, passed to `reset`.
+| `pull_encoder` | The format's encoder over a `wire::packet_sink`; move constructible, with `done()` true once the root is complete.
+| `make_encoder(packet, options)` | Builds the encoder over the serializer's packet.
+| `writer<E>` | The structural writer over an encoder, built from the encoder for each step.
+| `error_of(result)` | The error code of a failed writer result.
+| `plan(source, encoder, ec)` | Optional. A checked sizing pass over the repeatable source, run before the first byte, for formats whose lengths precede their content. What it records lives in the encoder.
+|===
+
+A toy format, JSON without escapes, shows every piece. Its encoder holds all its state, since
+the serializer builds a new writer for each step, and borrows string payload from the source
+instead of copying it:
+
+[source,cpp]
+----
+include::{examples}/serializer.cpp[tag=encoder,indent=0]
+----
+
+The writer maps the traversal's operations to the encoder:
+
+[source,cpp]
+----
+include::{examples}/serializer.cpp[tag=writer,indent=0]
+----
+
+The description names the pieces:
+
+[source,cpp]
+----
+include::{examples}/serializer.cpp[tag=format,indent=0]
+----
+
+Reading into a 7-byte buffer splits tokens freely; the concatenation is the complete output:
+
+[source,cpp]
+----
+include::{examples}/serializer.cpp[tag=read,indent=0]
+----
+
+A serializer is reused with `reset`:
+
+[source,cpp]
+----
+include::{examples}/serializer.cpp[tag=reuse,indent=0]
+----
+
+[listing]
+----
+include::{examples}/serializer.expected[]
+----
+
+The serializer holds one encoder operation at a time in a `wire::packet`: writes of up to 64
+bytes in total inline, larger ones in an overflow buffer bounded by one operation, and payload
+borrowed from the source when the encoder lends it. A read stops when the buffer is full, so
+when the operations left write nothing (the end of a counted container in some formats),
+`done()` becomes true only at the next read with a nonempty buffer, which returns nothing.

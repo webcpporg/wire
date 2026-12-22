@@ -1,0 +1,7 @@
+forwarded: { "name" "demo" "sizes" [2 -5 42 ] } (ok)
+bytes: unsupported_value
+fragment: unsupported_value
+2^63: unsupported_value
+unsized array: unsupported_shape
+unchanged: true
+pump: [2 "ok", unsupported_value at event 2

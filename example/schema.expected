@@ -1,0 +1,11 @@
+plain_format:
+  declaration  name length
+  bytewise     length name
+  length_first name length
+renaming_format:
+  declaration  path length
+  bytewise     length path
+  length_first path length
+find("length") = 1
+find("size") = 2 (npos = 2)
+after visit: demo 43
