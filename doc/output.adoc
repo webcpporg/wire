@@ -8,9 +8,14 @@
 == Output traversal
 
 `wire::output_traversal<T, Binding>` borrows a source and, on each call, submits exactly one
-operation to a _structural writer_, the format's adapter over its encoder. A format's push
-output runs the traversal until it is done; its pull serializer runs it one operation at a
-time between caller reads.
+operation to a _structural writer_, the format's adapter over its encoder. A pull serializer
+runs this traversal one operation at a time between caller reads.
+
+For a complete write, `wire::write_direct<Binding>(source, writer)` submits the same operations
+in the same order in one call. It uses the source schema to visit fields and elements directly,
+without keeping resumable state. It returns `true` on success and stops at the first refusal
+with `false`. The writer retains any diagnostic and any bytes it has already accepted.
+Choose the resumable traversal when an operation might need to be retried.
 
 [cols="2,3",options="header"]
 |===

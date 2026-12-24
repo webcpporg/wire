@@ -159,6 +159,40 @@ struct output_state<T, B> {
     }
 };
 
+/** Collect stable entry addresses and apply the writer's map order. */
+template <class T, class W>
+void collect_entries(T const& items, W& w,
+                     boost::container::vector<std::ranges::range_value_t<T const> const*>& order) {
+    using key_type = T::key_type;
+    order.clear();
+    if constexpr (std::ranges::sized_range<T const>) {
+        order.reserve(std::ranges::size(items));
+    }
+    for (auto const& item : items) {
+        order.push_back(std::addressof(item));
+    }
+    if constexpr (sorting_writer<W, key_type>) {
+        if (sorts_map_keys<W, key_type>(w)) {
+            auto const less = [&w](auto const* a, auto const* b) {
+                return w.map_key_less(a->first, b->first);
+            };
+            if (!std::is_sorted(order.begin(), order.end(), less)) {
+                std::sort(order.begin(), order.end(), less);
+            }
+        }
+    }
+}
+
+/** A schema-aware writer may use the names before accepting the record. */
+template <class Layout, class W>
+auto open_record(W& w) {
+    if constexpr (requires { w.begin_record(Layout::count, Layout::declared); }) {
+        return w.begin_record(Layout::count, Layout::declared);
+    } else {
+        return w.begin_record(Layout::count);
+    }
+}
+
 /** Borrow stable entries, ordering their addresses only when the writer asks. */
 template <class T, class B>
     requires map_for<T, B>
@@ -190,7 +224,11 @@ struct output_state<T, B> {
     template <class W>
     auto operator()(T const& items, W& w) {
         if (!active()) {
-            return on_success(w.begin_map(size_hint(items)), [&] { collect(items, w); });
+            return on_success(w.begin_map(size_hint(items)), [&] {
+                detail::collect_entries(items, w, order);
+                index = 0;
+                state = step::key;
+            });
         }
         if (index == order.size()) {
             return on_success(w.end_map(), [&] {
@@ -208,32 +246,6 @@ struct output_state<T, B> {
                 state = step::key;
             }
         });
-    }
-
-private:
-    // Borrow every entry, in the writer's order when it sorts keys, and expect the first key.
-    template <class W>
-    void collect(T const& items, W& w) {
-        using key_type = T::key_type;
-        order.clear();
-        if constexpr (std::ranges::sized_range<T const>) {
-            order.reserve(std::ranges::size(items));
-        }
-        for (auto const& item : items) {
-            order.push_back(std::addressof(item));
-        }
-        if constexpr (sorting_writer<W, key_type>) {
-            if (sorts_map_keys<W, key_type>(w)) {
-                auto const less = [&w](entry const* a, entry const* b) {
-                    return w.map_key_less(a->first, b->first);
-                };
-                if (!std::is_sorted(order.begin(), order.end(), less)) {
-                    std::sort(order.begin(), order.end(), less);
-                }
-            }
-        }
-        index = 0;
-        state = step::key;
     }
 };
 
@@ -268,14 +280,7 @@ struct output_state<T, B> {
     template <class W>
     auto operator()(T const& item, W& w) {
         if (!active()) {
-            auto const begin = [&] {
-                if constexpr (requires { w.begin_record(layout::count, layout::declared); }) {
-                    return w.begin_record(layout::count, layout::declared);
-                } else {
-                    return w.begin_record(layout::count);
-                }
-            };
-            return on_success(begin(), [&] {
+            return on_success(detail::open_record<layout>(w), [&] {
                 order = &layout::permutation(record_order_of(w));
                 index = 0;
                 state = step::key;
@@ -306,7 +311,100 @@ struct output_state<T, B> {
     }
 };
 
+/** A complete write follows the finite source schema with no suspension points. */
+template <class B>
+struct direct_output {
+    /** Visit fields in declaration order directly, or use the selected static permutation. */
+    template <class T, class W>
+    static bool record(T const& item, W& w) {
+        using layout = record_schema<T, B>;
+        if (!detail::open_record<layout>(w)) {
+            return false;
+        }
+        auto const order = record_order_of(w);
+        if constexpr (layout::count != 0) {
+            if (order == key_order::declaration) {
+                bool accepted = true;
+                std::size_t index = 0;
+                boost::mp11::mp_for_each<typename layout::members>([&](auto descriptor) {
+                    accepted = accepted && w.field(layout::declared[index++]) &&
+                               write(item.*descriptor.pointer, w);
+                });
+                if (!accepted) {
+                    return false;
+                }
+            } else {
+                for (auto const index : layout::permutation(order)) {
+                    if (!w.field(layout::declared[index]) ||
+                        !layout::visit(item, index,
+                                       [&](auto const& field) { return write(field, w); })) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return static_cast<bool>(w.end_record());
+    }
+
+    /** Submit the entries of a map in the order selected by the binding. */
+    template <class T, class W>
+    static bool map(T const& items, W& w) {
+        if (!w.begin_map(size_hint(items))) {
+            return false;
+        }
+        boost::container::vector<std::ranges::range_value_t<T const> const*> order;
+        detail::collect_entries(items, w, order);
+        for (auto const* item : order) {
+            if (!w.map_key(item->first) || !write(item->second, w)) {
+                return false;
+            }
+        }
+        return static_cast<bool>(w.end_map());
+    }
+
+    /** Select the structural operation statically for each source type. */
+    template <class T, class W>
+    static bool write(T const& item, W& w) {
+        if constexpr (record_for<T, B>) {
+            return record(item, w);
+        } else if constexpr (map_for<T, B>) {
+            return map(item, w);
+        } else if constexpr (sequence_for<T, B>) {
+            if (!w.begin_sequence(size_hint(item))) {
+                return false;
+            }
+            for (auto const& element : item) {
+                if (!write(element, w)) {
+                    return false;
+                }
+            }
+            return static_cast<bool>(w.end_sequence());
+        } else {
+            return static_cast<bool>(w.leaf(item));
+        }
+    }
+};
+
 }  // namespace detail
+
+/** Submit a complete source to a structural writer without saving a continuation.
+
+    Operations and key order follow @ref output_traversal. The writer owns
+    any diagnostic and retains the accepted prefix on failure. Allocation,
+    iterator and writer exceptions propagate.
+    @tparam B Format binding.
+    @tparam T Supported source type.
+    @tparam W Structural writer type.
+    @param source Root value, kept alive and unchanged during the call.
+    @param writer Destination accepting the structural operations.
+    @return True if every operation succeeded, false at the first refusal.
+    @see "Output traversal"
+*/
+template <class B, class T, class W>
+    requires source_for<T, B>
+[[nodiscard]] bool write_direct(T const& source, W& writer) {
+    return detail::direct_output<B>::write(source, writer);
+}
 
 /** A resumable output traversal of one borrowed application value.
 

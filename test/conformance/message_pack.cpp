@@ -238,6 +238,14 @@ void record_header() {
     BOOST_TEST(writer.received);
     BOOST_TEST(encoder.finish());
     BOOST_TEST_EQ(hex_of(output), entry_hex);
+
+    bytes direct;
+    mp::encoder complete{mp::append_sink<bytes>(direct)};
+    header_writer<decltype(complete)> direct_writer{.encoder = complete};
+    BOOST_TEST(wire::write_direct<entry_binding>(item, direct_writer));
+    BOOST_TEST(direct_writer.received);
+    BOOST_TEST(complete.finish());
+    BOOST_TEST(direct == output);
 }
 
 void closed_records_and_overflow() {

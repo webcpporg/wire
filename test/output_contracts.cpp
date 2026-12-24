@@ -10,9 +10,11 @@
 #include <boost/describe.hpp>
 #include <boost/throw_exception.hpp>
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstddef>
+#include <forward_list>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -53,10 +55,11 @@ struct retry_writer {
 
     bool sort{};
     std::vector<std::string> attempts;
+    std::optional<std::size_t> direct_budget{};
 
     response offer(std::string_view token) {
         attempts.emplace_back(token);
-        if (attempts.size() % 2 != 0) {
+        if (direct_budget ? attempts.size() > *direct_budget : attempts.size() % 2 != 0) {
             return {};
         }
         return std::make_unique<std::string>(token);
@@ -102,6 +105,13 @@ struct retry_writer {
 
 template <class T>
 void retry_every_step(T const& source, bool sort, std::span<std::string_view const> expected) {
+    // Direct writing must stop at the first refusal, including on close.
+    for (std::size_t budget = 0; budget <= expected.size(); ++budget) {
+        retry_writer direct{.sort = sort, .attempts = {}, .direct_budget = budget};
+        BOOST_TEST_EQ(wire::write_direct<binding>(source, direct), budget == expected.size());
+        auto const submitted = (std::min)(budget + 1, expected.size());
+        BOOST_TEST(std::ranges::equal(direct.attempts, expected.first(submitted)));
+    }
     wire::output_traversal<T, binding> next(source);
     retry_writer writer{.sort = sort, .attempts = {}};
     BOOST_TEST(!next.done());
@@ -161,6 +171,7 @@ void traversal_retries() {
     retry_every_step(item, true, sorted);
     retry_every_step(item, false, natural);
     retry_every_step(item.id, false, std::array{"3"sv});
+    retry_every_step(std::forward_list<int>{1, 2}, false, std::array{"[?"sv, "1"sv, "2"sv, "]"sv});
 }
 
 struct calls {
