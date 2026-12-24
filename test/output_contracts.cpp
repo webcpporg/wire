@@ -17,10 +17,12 @@
 #include <forward_list>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -52,7 +54,15 @@ BOOST_DESCRIBE_STRUCT(record, (), (tags, id))
 struct retry_writer {
     // A move-only response also verifies that every layer returns the
     // writer's actual result, including the payload of a successful call.
-    using response = std::unique_ptr<std::string>;
+    struct response {
+        std::unique_ptr<std::string> value{};
+
+        explicit operator bool() const noexcept { return value != nullptr; }
+
+        bool operator!() const = delete;
+        bool operator&&(bool) const = delete;
+        friend bool operator&&(bool, response const&) = delete;
+    };
 
     bool sort{};
     std::vector<std::string> attempts;
@@ -63,7 +73,7 @@ struct retry_writer {
         if (direct_budget ? attempts.size() > *direct_budget : attempts.size() % 2 != 0) {
             return {};
         }
-        return std::make_unique<std::string>(token);
+        return {.value = std::make_unique<std::string>(token)};
     }
 
     static wire::key_order record_order() { return wire::key_order::length_first; }
@@ -122,7 +132,7 @@ void retry_every_step(T const& source, bool sort, std::span<std::string_view con
             auto const result = next(writer);
             BOOST_TEST_EQ(static_cast<bool>(result), accept);
             if (result) {
-                BOOST_TEST_EQ(*result, token);
+                BOOST_TEST_EQ(*result.value, token);
             }
             if (!BOOST_TEST_EQ(writer.attempts.size(), before + 1)) {
                 return;
@@ -138,10 +148,39 @@ template <class Map>
 void map_order_storage(Map const& entries, bool sort, bool reorder) {
     wire::detail::output_state<Map, binding> state;
     retry_writer writer{.sort = sort, .attempts = {}, .direct_budget = 1};
-    if (!BOOST_TEST(state(entries, writer))) {
+    if (!BOOST_TEST(static_cast<bool>(state(entries, writer)))) {
         return;
     }
     BOOST_TEST_EQ(state.order.capacity() != 0, reorder);
+}
+
+// Range-for would call these non-callable names. The ranges customization
+// points instead find the hidden friends, with a separate sentinel.
+template <class Container>
+struct adl_source : Container {
+    enum { begin, end };
+
+    friend auto begin(adl_source const& source) {
+        using difference = std::ranges::range_difference_t<Container const>;
+        return std::counted_iterator(source.Container::begin(),
+                                     static_cast<difference>(source.size()));
+    }
+
+    friend std::default_sentinel_t end(adl_source const& /*source*/) { return {}; }
+};
+
+void adl_sources() {
+    using numbers = adl_source<std::vector<int>>;
+    using dictionary = adl_source<std::map<std::string, int>>;
+    static_assert(wire::sequence_for<numbers, binding> &&
+                  !std::ranges::common_range<numbers const>);
+    static_assert(wire::map_for<dictionary, binding> &&
+                  !std::ranges::common_range<dictionary const>);
+    numbers const values{{1, 2}};
+    dictionary const entries{{{"a", 3}, {"b", 4}}};
+    retry_every_step(values, false, std::array{"[2"sv, "1"sv, "2"sv, "]"sv});
+    retry_every_step(entries, false, std::array{"("sv, "a"sv, "3"sv, "b"sv, "4"sv, ")"sv});
+    retry_every_step(entries, true, std::array{"("sv, "b"sv, "4"sv, "a"sv, "3"sv, ")"sv});
 }
 
 void traversal_retries() {
@@ -449,6 +488,7 @@ void sink_boundaries() {
 
 int main() {
     traversal_retries();
+    adl_sources();
     serializer_recovery(refusal::plan, wire::errc::output_limit_exceeded);
     serializer_recovery(refusal::write, wire::errc::sink_rejected);
 #ifndef WEBCPP_WIRE_NO_EXCEPTIONS

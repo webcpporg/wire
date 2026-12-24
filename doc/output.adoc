@@ -16,6 +16,9 @@ in the same order in one call. It uses the source schema to visit fields and ele
 without keeping resumable state. It returns `true` on success and stops at the first refusal
 with `false`. The writer retains any diagnostic and any bytes it has already accepted.
 Choose the resumable traversal when an operation might need to be retried.
+Both paths find iterators with `std::ranges::begin` and `std::ranges::end`.
+An eligible sequence or map can supply them as free functions and end with a distinct
+sentinel type.
 
 [cols="2,3",options="header"]
 |===
@@ -32,7 +35,8 @@ Choose the resumable traversal when an operation might need to be retried.
 |===
 
 Every operation returns one result type, contextually convertible to bool: true when the
-writer accepted it. A writer may also declare `record_order()`, the `wire::key_order` of its
+writer accepted it. Wire uses the boolean conversion even when the result type overloads
+logical operators. A writer may also declare `record_order()`, the `wire::key_order` of its
 records (declaration order by default), and `map_key_less(a, b)` with an optional
 `sort_map_keys()`, to receive the entries of dynamic maps in its own order.
 

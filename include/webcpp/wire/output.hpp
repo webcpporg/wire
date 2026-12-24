@@ -159,6 +159,14 @@ struct output_state<T, B> {
     }
 };
 
+/** Use the same iterator customization points as stable_range even when
+    member names would hide the range's free begin and end from range-for.
+*/
+template <class R>
+auto source_elements(R const& source) {
+    return std::ranges::subrange(std::ranges::begin(source), std::ranges::end(source));
+}
+
 /** Keep the order table empty whenever source iteration is sufficient. */
 template <class T, class W>
 void collect_entries(T const& items, W& w,
@@ -178,7 +186,7 @@ void collect_entries(T const& items, W& w,
         if constexpr (std::ranges::sized_range<T const>) {
             order.reserve(std::ranges::size(items));
         }
-        for (auto const& item : items) {
+        for (auto const& item : detail::source_elements(items)) {
             order.push_back(std::addressof(item));
         }
         std::sort(order.begin(), order.end(),
@@ -331,7 +339,7 @@ struct direct_output {
     template <class T, class W>
     static bool record(T const& item, W& w) {
         using layout = record_schema<T, B>;
-        if (!detail::open_record<layout>(w)) {
+        if (!static_cast<bool>(detail::open_record<layout>(w))) {
             return false;
         }
         auto const order = record_order_of(w);
@@ -340,7 +348,7 @@ struct direct_output {
                 bool accepted = true;
                 std::size_t index = 0;
                 boost::mp11::mp_for_each<typename layout::members>([&](auto descriptor) {
-                    accepted = accepted && w.field(layout::declared[index++]) &&
+                    accepted = accepted && static_cast<bool>(w.field(layout::declared[index++])) &&
                                write(item.*descriptor.pointer, w);
                 });
                 if (!accepted) {
@@ -348,7 +356,7 @@ struct direct_output {
                 }
             } else {
                 for (auto const index : layout::permutation(order)) {
-                    if (!w.field(layout::declared[index]) ||
+                    if (!static_cast<bool>(w.field(layout::declared[index])) ||
                         !layout::visit(item, index,
                                        [&](auto const& field) { return write(field, w); })) {
                         return false;
@@ -362,16 +370,16 @@ struct direct_output {
     /** Submit the entries of a map in the order selected by the binding. */
     template <class T, class W>
     static bool map(T const& items, W& w) {
-        if (!w.begin_map(size_hint(items))) {
+        if (!static_cast<bool>(w.begin_map(size_hint(items)))) {
             return false;
         }
         boost::container::vector<std::ranges::range_value_t<T const> const*> order;
         detail::collect_entries(items, w, order);
         auto const submit = [&](auto const& item) {
-            return w.map_key(item.first) && write(item.second, w);
+            return static_cast<bool>(w.map_key(item.first)) && write(item.second, w);
         };
         if (order.empty()) {
-            for (auto const& item : items) {
+            for (auto const& item : detail::source_elements(items)) {
                 if (!submit(item)) {
                     return false;
                 }
@@ -394,10 +402,10 @@ struct direct_output {
         } else if constexpr (map_for<T, B>) {
             return map(item, w);
         } else if constexpr (sequence_for<T, B>) {
-            if (!w.begin_sequence(size_hint(item))) {
+            if (!static_cast<bool>(w.begin_sequence(size_hint(item)))) {
                 return false;
             }
-            for (auto const& element : item) {
+            for (auto const& element : detail::source_elements(item)) {
                 if (!write(element, w)) {
                     return false;
                 }
