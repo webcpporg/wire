@@ -16,6 +16,7 @@ section describes changes for the next version of the collection.
 
 // tag::unreleased[]
 * Added `write_direct` for complete writes through a structural writer with the same schema and key ordering as the resumable traversal.
+* Reduced map storage for direct and resumable writes by visiting entries in place when their order already matches the writer.
 // end::unreleased[]
 
 [#wire-changelog-0-1-0]

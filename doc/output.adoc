@@ -80,11 +80,13 @@ The `std::unordered_map` of tags comes out in sorted key order because the write
 `map_key_less`: the traversal sorts pointers to the map's entries, and only when they are not
 already in order. Without it, entries follow the map's iteration.
 
-The traversal stores the state of the active record member only, one iterator per open
-sequence and the ordered entry pointers of each open map (O(n) pointers, O(n log n)
-comparisons when unsorted). It never builds a document or a textual intermediate. Keep the
-source and every element it refers to alive and unchanged until the traversal completes.
-Allocation and iterator exceptions propagate.
+Both paths visit entries directly when the writer accepts iteration order. When the writer
+requests a key order, a linear check lets an already ordered map use the same path. Only a map
+that needs reordering requires O(n) borrowed pointers and O(n log n) comparisons. The resumable
+traversal retains the state of the active record member and an iterator for each open sequence
+and each map being visited in source order. Neither path builds a document or a textual
+intermediate. Keep the source and every element it refers to alive and unchanged until the
+traversal completes. Allocation and iterator exceptions propagate.
 
 [#wire-sink-capacity]
 === Checking a group of writes

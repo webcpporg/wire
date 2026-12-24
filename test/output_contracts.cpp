@@ -15,6 +15,7 @@
 #include <concepts>
 #include <cstddef>
 #include <forward_list>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -132,6 +133,17 @@ void retry_every_step(T const& source, bool sort, std::span<std::string_view con
     }
 }
 
+// A map accepted in its source order needs no table of entry pointers.
+template <class Map>
+void map_order_storage(Map const& entries, bool sort, bool reorder) {
+    wire::detail::output_state<Map, binding> state;
+    retry_writer writer{.sort = sort, .attempts = {}, .direct_budget = 1};
+    if (!BOOST_TEST(state(entries, writer))) {
+        return;
+    }
+    BOOST_TEST_EQ(state.order.capacity() != 0, reorder);
+}
+
 void traversal_retries() {
     record const item{.tags = {{"a", {}}, {"b", {4, 5}}}, .id = 3};
     constexpr auto sorted = std::to_array<std::string_view>({
@@ -168,6 +180,12 @@ void traversal_retries() {
         ")",
         "}",
     });
+    map_order_storage(item.tags, false, false);
+    map_order_storage(item.tags, true, true);
+    std::map<std::string, std::vector<int>, std::greater<>> const descending{item.tags.begin(),
+                                                                             item.tags.end()};
+    map_order_storage(descending, true, false);
+    retry_every_step(descending, true, std::span(sorted).subspan(4, 10));
     retry_every_step(item, true, sorted);
     retry_every_step(item, false, natural);
     retry_every_step(item.id, false, std::array{"3"sv});

@@ -159,27 +159,30 @@ struct output_state<T, B> {
     }
 };
 
-/** Collect stable entry addresses and apply the writer's map order. */
+/** Keep the order table empty whenever source iteration is sufficient. */
 template <class T, class W>
 void collect_entries(T const& items, W& w,
                      boost::container::vector<std::ranges::range_value_t<T const> const*>& order) {
     using key_type = T::key_type;
     order.clear();
-    if constexpr (std::ranges::sized_range<T const>) {
-        order.reserve(std::ranges::size(items));
-    }
-    for (auto const& item : items) {
-        order.push_back(std::addressof(item));
-    }
     if constexpr (sorting_writer<W, key_type>) {
-        if (sorts_map_keys<W, key_type>(w)) {
-            auto const less = [&w](auto const* a, auto const* b) {
-                return w.map_key_less(a->first, b->first);
-            };
-            if (!std::is_sorted(order.begin(), order.end(), less)) {
-                std::sort(order.begin(), order.end(), less);
-            }
+        if (!sorts_map_keys<W, key_type>(w)) {
+            return;
         }
+        auto const less = [&w](auto const& a, auto const& b) -> bool {
+            return w.map_key_less(a.first, b.first);
+        };
+        if (std::ranges::is_sorted(items, less)) {
+            return;
+        }
+        if constexpr (std::ranges::sized_range<T const>) {
+            order.reserve(std::ranges::size(items));
+        }
+        for (auto const& item : items) {
+            order.push_back(std::addressof(item));
+        }
+        std::sort(order.begin(), order.end(),
+                  [&](auto const* a, auto const* b) { return less(*a, *b); });
     }
 }
 
@@ -199,7 +202,9 @@ template <class T, class B>
 struct output_state<T, B> {
     /** The entry type of the map. */
     using entry = std::ranges::range_value_t<T const>;
-    /** Borrowed entries in output order. */
+    /** Iterator for maps whose source order is sufficient. */
+    std::optional<std::ranges::iterator_t<T const>> position;
+    /** Borrowed entries in output order only when the keys need sorting. */
     boost::container::vector<entry const*> order;
     /** The position of the current entry in order. */
     std::size_t index{};
@@ -226,23 +231,31 @@ struct output_state<T, B> {
         if (!active()) {
             return on_success(w.begin_map(size_hint(items)), [&] {
                 detail::collect_entries(items, w, order);
+                if (order.empty()) {
+                    position.emplace(std::ranges::begin(items));
+                }
                 index = 0;
                 state = step::key;
             });
         }
-        if (index == order.size()) {
+        if (position ? *position == std::ranges::end(items) : index == order.size()) {
             return on_success(w.end_map(), [&] {
+                position.reset();
                 order.clear();
                 state = step::start;
             });
         }
-        auto const& item = *order[index];
+        auto const& item = position ? **position : *order[index];
         if (state == step::key) {
             return on_success(w.map_key(item.first), [&] { state = step::value; });
         }
         return on_success(child(item.second, w), [&] {
             if (!child.active()) {
-                ++index;
+                if (position) {
+                    ++*position;
+                } else {
+                    ++index;
+                }
                 state = step::key;
             }
         });
@@ -354,9 +367,20 @@ struct direct_output {
         }
         boost::container::vector<std::ranges::range_value_t<T const> const*> order;
         detail::collect_entries(items, w, order);
-        for (auto const* item : order) {
-            if (!w.map_key(item->first) || !write(item->second, w)) {
-                return false;
+        auto const submit = [&](auto const& item) {
+            return w.map_key(item.first) && write(item.second, w);
+        };
+        if (order.empty()) {
+            for (auto const& item : items) {
+                if (!submit(item)) {
+                    return false;
+                }
+            }
+        } else {
+            for (auto const* item : order) {
+                if (!submit(*item)) {
+                    return false;
+                }
             }
         }
         return static_cast<bool>(w.end_map());
@@ -412,8 +436,8 @@ template <class B, class T, class W>
     container boundary, a record field key, a map key or a leaf. A failed
     call leaves the traversal where it was, so the caller can stop. Record
     keys follow the writer's precomputed order. Map entries follow source
-    iteration, or the writer's comparator when it sorts keys, using O(n)
-    borrowed pointers. No step builds a document or a textual intermediate.
+    iteration, or the writer's comparator when it sorts keys. Only reordering
+    needs O(n) borrowed pointers. No step builds a document or a textual intermediate.
 
     Keep the source and every referenced element alive and unchanged until
     the traversal finishes or is abandoned. Allocation and iterator
