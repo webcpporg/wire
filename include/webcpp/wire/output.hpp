@@ -374,42 +374,47 @@ struct direct_output {
     /** Visit fields in declaration order directly, or use the selected static permutation. */
     template <class T, class W>
     static bool record(T const& item, W& w) {
-        using layout = record_schema<T, B>;
-        if (!static_cast<bool>(detail::open_record<layout>(w))) {
+        using item_schema = record_schema<T, B>;
+        if (!static_cast<bool>(detail::open_record<item_schema>(w))) {
             return false;
         }
-        if constexpr (layout::count == 0) {
+        if constexpr (item_schema::count == 0) {
             static_cast<void>(record_order_of(w));
         } else {
             if constexpr (fixed_order_writer<W> &&
-                          requires { w.template static_field<layout, 0>(); }) {
+                          requires { w.template static_field<item_schema, 0>(); }) {
                 constexpr auto order = W::static_record_names::value;
                 bool accepted = true;
-                boost::mp11::mp_for_each<boost::mp11::mp_iota_c<layout::count>>([&](auto position) {
-                    constexpr auto index = layout::permutation(order)[decltype(position)::value];
-                    using descriptor = boost::mp11::mp_at_c<typename layout::members, index>;
-                    accepted = accepted &&
-                               static_cast<bool>(w.template static_field<layout, index>()) &&
-                               write(item.*descriptor::pointer, w);
-                });
+                boost::mp11::mp_for_each<boost::mp11::mp_iota_c<item_schema::count>>(
+                    [&](auto position) {
+                        constexpr auto index =
+                            item_schema::permutation(order)[decltype(position)::value];
+                        using descriptor =
+                            boost::mp11::mp_at_c<typename item_schema::members, index>;
+                        accepted =
+                            accepted &&
+                            static_cast<bool>(w.template static_field<item_schema, index>()) &&
+                            write(item.*descriptor::pointer, w);
+                    });
                 if (!accepted) {
                     return false;
                 }
             } else if (auto const order = record_order_of(w); order == key_order::declaration) {
                 std::size_t index = 0;
                 bool accepted = true;
-                boost::mp11::mp_for_each<typename layout::members>([&](auto descriptor) {
-                    accepted = accepted && static_cast<bool>(w.field(layout::declared[index++])) &&
+                boost::mp11::mp_for_each<typename item_schema::members>([&](auto descriptor) {
+                    accepted = accepted &&
+                               static_cast<bool>(w.field(item_schema::declared[index++])) &&
                                write(item.*descriptor.pointer, w);
                 });
                 if (!accepted) {
                     return false;
                 }
             } else {
-                for (auto const index : layout::permutation(order)) {
-                    if (!static_cast<bool>(w.field(layout::declared[index])) ||
-                        !layout::visit(item, index,
-                                       [&](auto const& field) { return write(field, w); })) {
+                for (auto const index : item_schema::permutation(order)) {
+                    if (!static_cast<bool>(w.field(item_schema::declared[index])) ||
+                        !item_schema::visit(item, index,
+                                            [&](auto const& field) { return write(field, w); })) {
                         return false;
                     }
                 }
