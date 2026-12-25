@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace wire = webcpp::wire;
@@ -181,6 +182,104 @@ void adl_sources() {
     retry_every_step(values, false, std::array{"[2"sv, "1"sv, "2"sv, "]"sv});
     retry_every_step(entries, false, std::array{"("sv, "a"sv, "3"sv, "b"sv, "4"sv, ")"sv});
     retry_every_step(entries, true, std::array{"("sv, "b"sv, "4"sv, "a"sv, "3"sv, ")"sv});
+}
+
+struct empty_record {};
+BOOST_DESCRIBE_STRUCT(empty_record, (), ())
+
+struct observing_writer {
+    mutable std::size_t calls{};
+
+    [[nodiscard]] wire::key_order record_order() const {
+        ++calls;
+        return wire::key_order::declaration;
+    }
+
+    static bool begin_record(std::size_t size) { return size == 0; }
+
+    static bool end_record() { return true; }
+};
+
+void empty_record_order() {
+    empty_record const value;
+    observing_writer direct;
+    observing_writer resumed;
+    BOOST_TEST(wire::write_direct<binding>(value, direct));
+    wire::output_traversal<empty_record, binding> next(value);
+    BOOST_TEST(next(resumed));
+    BOOST_TEST(next(resumed));
+    BOOST_TEST(next.done());
+    BOOST_TEST_EQ(resumed.calls, 1u);
+    BOOST_TEST_EQ(direct.calls, resumed.calls);
+}
+
+// A fixed permutation takes precedence over the inherited runtime selector.
+struct fixed_writer : retry_writer {
+    using static_record_names =
+        std::integral_constant<wire::key_order, wire::key_order::declaration>;
+    using verify_source_extent = void;
+    using verify_source_order = void;
+    std::size_t fields{};
+
+    template <class Layout, std::size_t Index>
+    response static_field() {
+        ++fields;
+        return field(Layout::declared[Index]);
+    }
+};
+
+struct unchecked_writer : retry_writer {
+    using verify_source_order = std::false_type;
+    using verify_source_extent = std::false_type;
+};
+
+struct reported_sequence : std::vector<int> {
+    std::size_t reported{};
+
+    [[nodiscard]] std::size_t size() const noexcept { return reported; }
+};
+
+void check_selected_constraints() {
+    std::map<std::string, int> const entries{{"a", 1}, {"b", 2}};
+    unchecked_writer plain;
+    plain.direct_budget = 32;
+    BOOST_TEST(wire::write_direct<binding>(entries, plain));
+    reported_sequence items;
+    items.push_back(7);
+    for (auto const count : {0u, 1u, 2u}) {
+        items.reported = count;
+        fixed_writer checked;
+        checked.direct_budget = 32;
+        BOOST_TEST_EQ(wire::write_direct<binding>(items, checked), count == 1u);
+        BOOST_TEST_EQ(checked.attempts.size(), count == 0u ? 1u : count == 1u ? 3u : 2u);
+        BOOST_TEST(wire::write_direct<binding>(items, plain));
+    }
+}
+
+void fixed_order() {
+    record const item{.tags = {{"a", {}}, {"b", {}}}, .id = 3};
+    fixed_writer direct;
+    direct.sort = true;
+    direct.direct_budget = 32;
+    BOOST_TEST(wire::write_direct<binding>(item, direct));
+    BOOST_TEST_EQ(direct.fields, 2u);
+    BOOST_TEST_EQ(direct.attempts.at(1), "tags");
+    fixed_writer resumed;
+    resumed.sort = true;
+    resumed.direct_budget = 32;
+    wire::output_traversal<record, binding> next(item);
+    while (!next.done()) {
+        if (!BOOST_TEST(static_cast<bool>(next(resumed)))) {
+            return;
+        }
+    }
+    BOOST_TEST(std::ranges::equal(direct.attempts, resumed.attempts));
+
+    fixed_writer refused;
+    refused.direct_budget = 1;
+    BOOST_TEST(!wire::write_direct<binding>(item, refused));
+    BOOST_TEST_EQ(refused.fields, 1u);
+    BOOST_TEST_EQ(refused.attempts.size(), 2u);
 }
 
 void traversal_retries() {
@@ -488,6 +587,9 @@ void sink_boundaries() {
 
 int main() {
     traversal_retries();
+    fixed_order();
+    empty_record_order();
+    check_selected_constraints();
     adl_sources();
     serializer_recovery(refusal::plan, wire::errc::output_limit_exceeded);
     serializer_recovery(refusal::write, wire::errc::sink_rejected);

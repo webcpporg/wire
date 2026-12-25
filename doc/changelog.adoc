@@ -19,6 +19,7 @@ section describes changes for the next version of the collection.
 * Improved map output by avoiding temporary entry storage when the source order already matches the writer.
 * Fixed traversal of sequences and maps with free iterator accessors hidden from range-based loops by non-callable members.
 * Fixed direct writes to respect the boolean conversion of writer results that overload logical operators.
+* Added fixed record ordering, compile-time field selection and optional range size and key order checks for direct writers.
 // end::unreleased[]
 
 [#wire-changelog-0-1-0]

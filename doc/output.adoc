@@ -11,8 +11,8 @@
 operation to a _structural writer_, the format's adapter over its encoder. A pull serializer
 runs this traversal one operation at a time between caller reads.
 
-For a complete write, `wire::write_direct<Binding>(source, writer)` submits the same operations
-in the same order in one call. It uses the source schema to visit fields and elements directly,
+For a complete write, `wire::write_direct<Binding>(source, writer)` visits the same fields
+and elements in the same order in one call. It uses the source schema to visit fields and elements directly,
 without keeping resumable state. It returns `true` on success and stops at the first refusal
 with `false`. The writer retains any diagnostic and any bytes it has already accepted.
 Choose the resumable traversal when an operation might need to be retried.
@@ -39,6 +39,23 @@ writer accepted it. Wire uses the boolean conversion even when the result type o
 logical operators. A writer may also declare `record_order()`, the `wire::key_order` of its
 records (declaration order by default), and `map_key_less(a, b)` with an optional
 `sort_map_keys()`, to receive the entries of dynamic maps in its own order.
+
+A writer can fix its record order by defining `static_record_names` as
+`std::integral_constant<wire::key_order, Order>`. Both traversals then use
+`Order` in preference to `record_order()`. For a writer that also supplies
+`static_field<Layout, Index>()`, the direct traversal calls that operation
+instead of `field(key)`. The index identifies the member in declaration
+order. The writer can prepare the encoding of `Layout::declared[Index]`
+at compile time. A resumable traversal still calls `field(key)`.
+
+Two optional type aliases request additional checks during a direct write.
+
+* `using verify_source_extent = void` rejects an extra element before
+  submitting it and a missing element before closing a sized range.
+* `using verify_source_order = void` requires a writer with `map_key_less`
+  to receive strictly increasing keys. Wire checks each adjacent pair after
+  the writer accepts the key and before submitting its value. On refusal
+  the accepted prefix can include that key.
 
 This writer prints each operation, indented by depth. It selects a key order for records and
 sorts the keys of dynamic maps; a budget lets it refuse operations:

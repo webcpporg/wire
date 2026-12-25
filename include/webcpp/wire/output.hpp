@@ -17,6 +17,7 @@
 #include <boost/variant2/variant.hpp>
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -26,16 +27,37 @@
 
 namespace webcpp::wire {
 
+namespace detail {
+
+/** A fixed key order applies to all record traversals of this writer. */
+template <class W>
+concept fixed_order_writer =
+    std::same_as<typename W::static_record_names,
+                 std::integral_constant<key_order, W::static_record_names::value>>;
+
+/** Direct writers can request a check of every announced range size. */
+template <class W>
+concept checks_extent = std::same_as<typename W::verify_source_extent, void>;
+
+/** Direct writers can require strictly increasing map keys. */
+template <class W>
+concept checks_order = std::same_as<typename W::verify_source_order, void>;
+
+}  // namespace detail
+
 /** The record key order a writer selects, declaration order by default.
-    @tparam W Structural writer type, which may declare `record_order()`.
+    @tparam W Structural writer type. A fixed `static_record_names` order takes precedence over
+   `record_order()`.
     @param w Structural writer.
     @return The policy for the current output.
 */
 template <class W>
 [[nodiscard]] key_order record_order_of(W const& w) noexcept {
-    if constexpr (requires {
-                      { w.record_order() } -> std::convertible_to<key_order>;
-                  }) {
+    if constexpr (detail::fixed_order_writer<W>) {
+        return W::static_record_names::value;
+    } else if constexpr (requires {
+                             { w.record_order() } -> std::convertible_to<key_order>;
+                         }) {
         return w.record_order();
     } else {
         return key_order::declaration;
@@ -101,15 +123,22 @@ public:
     void finish() { active_.template emplace<0>(); }
 };
 
-/** Run a continuation when a writer accepted an operation, and return the writer's result.
+/** Submit an operation, run a continuation when the writer accepted it, and return its result.
 
-    The result is a parameter, so returning it moves it, whatever its type.
-    @param status The writer's result, contextually convertible to bool.
-    @param then Continuation run only when status reports success.
-    @return status.
+    The operation is a callable so that its result is created in the storage of
+    this function's own result: the compiler may elide the copy of the named local result.
+    @param submit Callable that submits one operation and returns the writer's result,
+        contextually convertible to bool.
+    @param then Continuation run only when the result reports success.
+    @return The writer's result.
 */
-template <class S, class F>
-S on_success(S status, F&& then) {
+template <class Submit, class F>
+std::invoke_result_t<Submit> on_success(Submit&& submit, F&& then) {
+    // Class results may need a mutable conversion to bool or a move on return.
+    using result_type = std::invoke_result_t<Submit>;
+    using local_type =
+        std::conditional_t<std::is_scalar_v<result_type>, result_type const, result_type>;
+    local_type status = std::forward<Submit>(submit)();
     if (status) {
         std::forward<F>(then)();
     }
@@ -145,17 +174,18 @@ struct output_state<T, B> {
     template <class W>
     auto operator()(T const& items, W& w) {
         if (!position) {
-            return on_success(w.begin_sequence(size_hint(items)),
+            return on_success([&] { return w.begin_sequence(size_hint(items)); },
                               [&] { position.emplace(std::ranges::begin(items)); });
         }
         if (*position == std::ranges::end(items)) {
-            return on_success(w.end_sequence(), [&] { position.reset(); });
+            return on_success([&] { return w.end_sequence(); }, [&] { position.reset(); });
         }
-        return on_success(child(**position, w), [&] {
-            if (!child.active()) {
-                ++*position;
-            }
-        });
+        return on_success([&] { return child(**position, w); },
+                          [&] {
+                              if (!child.active()) {
+                                  ++*position;
+                              }
+                          });
     }
 };
 
@@ -237,36 +267,39 @@ struct output_state<T, B> {
     template <class W>
     auto operator()(T const& items, W& w) {
         if (!active()) {
-            return on_success(w.begin_map(size_hint(items)), [&] {
-                detail::collect_entries(items, w, order);
-                if (order.empty()) {
-                    position.emplace(std::ranges::begin(items));
-                }
-                index = 0;
-                state = step::key;
-            });
+            return on_success([&] { return w.begin_map(size_hint(items)); },
+                              [&] {
+                                  detail::collect_entries(items, w, order);
+                                  if (order.empty()) {
+                                      position.emplace(std::ranges::begin(items));
+                                  }
+                                  index = 0;
+                                  state = step::key;
+                              });
         }
         if (position ? *position == std::ranges::end(items) : index == order.size()) {
-            return on_success(w.end_map(), [&] {
-                position.reset();
-                order.clear();
-                state = step::start;
-            });
+            return on_success([&] { return w.end_map(); },
+                              [&] {
+                                  position.reset();
+                                  order.clear();
+                                  state = step::start;
+                              });
         }
         auto const& item = position ? **position : *order[index];
         if (state == step::key) {
-            return on_success(w.map_key(item.first), [&] { state = step::value; });
+            return on_success([&] { return w.map_key(item.first); }, [&] { state = step::value; });
         }
-        return on_success(child(item.second, w), [&] {
-            if (!child.active()) {
-                if (position) {
-                    ++*position;
-                } else {
-                    ++index;
-                }
-                state = step::key;
-            }
-        });
+        return on_success([&] { return child(item.second, w); },
+                          [&] {
+                              if (!child.active()) {
+                                  if (position) {
+                                      ++*position;
+                                  } else {
+                                      ++index;
+                                  }
+                                  state = step::key;
+                              }
+                          });
     }
 };
 
@@ -301,32 +334,35 @@ struct output_state<T, B> {
     template <class W>
     auto operator()(T const& item, W& w) {
         if (!active()) {
-            return on_success(detail::open_record<layout>(w), [&] {
-                order = &layout::permutation(record_order_of(w));
-                index = 0;
-                state = step::key;
-            });
+            return on_success([&] { return detail::open_record<layout>(w); },
+                              [&] {
+                                  order = &layout::permutation(record_order_of(w));
+                                  index = 0;
+                                  state = step::key;
+                              });
         }
         if (index == layout::count) {
-            return on_success(w.end_record(), [&] { state = step::start; });
+            return on_success([&] { return w.end_record(); }, [&] { state = step::start; });
         }
         if constexpr (layout::count == 0) {
             std::unreachable();  // index == count was handled above
         } else {
             auto const member = (*order)[index];
             if (state == step::key) {
-                return on_success(w.field(layout::declared[member]), [&] { state = step::value; });
+                return on_success([&] { return w.field(layout::declared[member]); },
+                                  [&] { state = step::value; });
             }
             return layout::visit(item, member, [&](auto const& field) {
                 using field_type = std::remove_cvref_t<decltype(field)>;
                 auto& cursor = child.template get<field_type>();
-                return on_success(cursor(field, w), [&] {
-                    if (!cursor.active()) {
-                        child.finish();
-                        ++index;
-                        state = step::key;
-                    }
-                });
+                return on_success([&] { return cursor(field, w); },
+                                  [&] {
+                                      if (!cursor.active()) {
+                                          child.finish();
+                                          ++index;
+                                          state = step::key;
+                                      }
+                                  });
             });
         }
     }
@@ -342,11 +378,26 @@ struct direct_output {
         if (!static_cast<bool>(detail::open_record<layout>(w))) {
             return false;
         }
-        auto const order = record_order_of(w);
-        if constexpr (layout::count != 0) {
-            if (order == key_order::declaration) {
+        if constexpr (layout::count == 0) {
+            static_cast<void>(record_order_of(w));
+        } else {
+            if constexpr (fixed_order_writer<W> &&
+                          requires { w.template static_field<layout, 0>(); }) {
+                constexpr auto order = W::static_record_names::value;
                 bool accepted = true;
+                boost::mp11::mp_for_each<boost::mp11::mp_iota_c<layout::count>>([&](auto position) {
+                    constexpr auto index = layout::permutation(order)[decltype(position)::value];
+                    using descriptor = boost::mp11::mp_at_c<typename layout::members, index>;
+                    accepted = accepted &&
+                               static_cast<bool>(w.template static_field<layout, index>()) &&
+                               write(item.*descriptor::pointer, w);
+                });
+                if (!accepted) {
+                    return false;
+                }
+            } else if (auto const order = record_order_of(w); order == key_order::declaration) {
                 std::size_t index = 0;
+                bool accepted = true;
                 boost::mp11::mp_for_each<typename layout::members>([&](auto descriptor) {
                     accepted = accepted && static_cast<bool>(w.field(layout::declared[index++])) &&
                                write(item.*descriptor.pointer, w);
@@ -367,16 +418,50 @@ struct direct_output {
         return static_cast<bool>(w.end_record());
     }
 
+    /** Opted-in writers refuse excess input before writing the next element or key. */
+    template <class W>
+    static bool accept_next(std::optional<std::size_t> const& announced, std::size_t& seen) {
+        if constexpr (checks_extent<W>) {
+            if (announced && seen == *announced) {
+                return false;
+            }
+            ++seen;
+        }
+        return true;
+    }
+
+    /** Compare adjacent keys only for writers that explicitly request strict order. */
+    template <class W, class K>
+    static bool accept_key(W& w, K const*& previous, K const& key) {
+        if constexpr (sorting_writer<W, K> && checks_order<W>) {
+            if (previous != nullptr && !static_cast<bool>(w.map_key_less(*previous, key))) {
+                return false;
+            }
+            previous = std::addressof(key);
+        }
+        return true;
+    }
+
     /** Submit the entries of a map in the order selected by the binding. */
     template <class T, class W>
     static bool map(T const& items, W& w) {
-        if (!static_cast<bool>(w.begin_map(size_hint(items)))) {
+        auto const announced = size_hint(items);
+        std::size_t seen = 0;
+        if (!static_cast<bool>(w.begin_map(announced))) {
             return false;
         }
         boost::container::vector<std::ranges::range_value_t<T const> const*> order;
         detail::collect_entries(items, w, order);
+        // Source entries remain stable for the duration of a direct write.
+        typename T::key_type const* previous = nullptr;
         auto const submit = [&](auto const& item) {
-            return static_cast<bool>(w.map_key(item.first)) && write(item.second, w);
+            if (!accept_next<W>(announced, seen)) {
+                return false;
+            }
+            if (!static_cast<bool>(w.map_key(item.first))) {
+                return false;
+            }
+            return accept_key(w, previous, item.first) && write(item.second, w);
         };
         if (order.empty()) {
             for (auto const& item : detail::source_elements(items)) {
@@ -391,6 +476,11 @@ struct direct_output {
                 }
             }
         }
+        if constexpr (checks_extent<W>) {
+            if (announced && seen != *announced) {
+                return false;
+            }
+        }
         return static_cast<bool>(w.end_map());
     }
 
@@ -402,11 +492,18 @@ struct direct_output {
         } else if constexpr (map_for<T, B>) {
             return map(item, w);
         } else if constexpr (sequence_for<T, B>) {
-            if (!static_cast<bool>(w.begin_sequence(size_hint(item)))) {
+            auto const announced = size_hint(item);
+            std::size_t seen = 0;
+            if (!static_cast<bool>(w.begin_sequence(announced))) {
                 return false;
             }
             for (auto const& element : detail::source_elements(item)) {
-                if (!write(element, w)) {
+                if (!accept_next<W>(announced, seen) || !write(element, w)) {
+                    return false;
+                }
+            }
+            if constexpr (checks_extent<W>) {
+                if (announced && seen != *announced) {
                     return false;
                 }
             }
@@ -424,6 +521,12 @@ struct direct_output {
     Operations and key order follow @ref output_traversal. The writer owns
     any diagnostic and retains the accepted prefix on failure. Allocation,
     iterator and writer exceptions propagate.
+
+    A writer may opt into static fields by defining `static_record_names` as
+    an integral constant of type key_order and accepting `static_field<Layout, Index>()`.
+    This constant selects its fixed permutation. A writer with `using verify_source_extent = void`
+    checks sized ranges against the number of submissions. A sorting writer with
+    `using verify_source_order = void` requires strictly increasing keys, including after sorting.
     @tparam B Format binding.
     @tparam T Supported source type.
     @tparam W Structural writer type.
@@ -483,7 +586,7 @@ public:
     */
     template <class W>
     auto operator()(W& w) {
-        return detail::on_success(state_(*source_, w), [&] { started_ = true; });
+        return detail::on_success([&] { return state_(*source_, w); }, [&] { started_ = true; });
     }
 
     /** Whether the root has been delivered completely.
