@@ -113,21 +113,32 @@ public:
     */
     [[nodiscard]] static constexpr std::size_t find(std::string_view key) noexcept {
         auto const& p = orders[static_cast<std::size_t>(key_order::bytewise)];
-        std::size_t lo = 0;
-        std::size_t hi = count;
-        while (lo < hi) {
-            auto const mid = lo + ((hi - lo) / 2);
-            auto const c = compare_bytes(declared[p[mid]], key);
-            if (c == 0) {
-                return p[mid];
+        // At most two candidates need only equality. Try the same midpoint
+        // as binary search, including for schemas with colliding names.
+        if constexpr (count == 1) {
+            return key == declared[0] ? 0 : npos;
+        } else if constexpr (count == 2) {
+            if (key == declared[p[1]]) {
+                return p[1];
             }
-            if (c < 0) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+            return key == declared[p[0]] ? p[0] : npos;
+        } else {
+            std::size_t lo = 0;
+            std::size_t hi = count;
+            while (lo < hi) {
+                auto const mid = lo + ((hi - lo) / 2);
+                auto const c = compare_bytes(declared[p[mid]], key);
+                if (c == 0) {
+                    return p[mid];
+                }
+                if (c < 0) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
+            return npos;
         }
-        return npos;
     }
 
     /** Apply a callable to the member at a declaration index.

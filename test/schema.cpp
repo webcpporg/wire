@@ -30,6 +30,17 @@ struct file_entry {
 };
 BOOST_DESCRIBE_STRUCT(file_entry, (), (name, size))
 
+struct single {
+    int value{};
+};
+BOOST_DESCRIBE_STRUCT(single, (), (value))
+
+struct pair {
+    int a{};
+    int b{};
+};
+BOOST_DESCRIBE_STRUCT(pair, (), (a, b))
+
 struct collides {
     int a{};
     int b{};
@@ -60,6 +71,10 @@ BOOST_DESCRIBE_STRUCT(cycle, (), (children))
 
 template <>
 inline constexpr std::string_view webcpp::wire::field_name<&model::file_entry::size> = "length";
+template <>
+inline constexpr std::string_view webcpp::wire::field_name<&model::pair::a> = "a\0"sv;
+template <>
+inline constexpr std::string_view webcpp::wire::field_name<&model::pair::b> = "a\xff"sv;
 template <>
 inline constexpr std::string_view webcpp::wire::field_name<&model::collides::b> = "a";
 template <>
@@ -113,6 +128,13 @@ int main() {
     static_assert(schema::permutation(wire::key_order::declaration)[0] == 0);
     static_assert(schema::find("length") == 1 && schema::find("name") == 0 &&
                   schema::find("size") == schema::npos);
+
+    using one = wire::record_schema<model::single, plain>;
+    static_assert(one::find("value") == 0 && one::find("values") == one::npos);
+    using two = wire::record_schema<model::pair, plain>;
+    static_assert(two::find("a\0"sv) == 0 && two::find("a\xff"sv) == 1);
+    static_assert(two::find("a") == two::npos && two::find("a\0b"sv) == two::npos);
+    static_assert(wire::record_schema<model::collides, plain>::find("a") == 1);
 
     // Precedence: a format override, then the shared name, then the identifier.
     using renamed = wire::record_schema<model::file_entry, renaming>;
