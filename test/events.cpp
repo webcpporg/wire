@@ -178,10 +178,10 @@ void record_key_storage() {
         BOOST_TEST(!ec);
     };
     pending({.kind = wire::event_kind::begin_map});
-    auto const unused = input.key_bytes;
+    auto const unused = input.record.key_bytes;
     std::string first = "name";
     pending(wire::make_text(first));
-    BOOST_TEST(input.key_bytes == unused);
+    BOOST_TEST(input.record.key_bytes == unused);
     first.assign(first.size(), 'x');
     pending(wire::make_text("value"));
     std::string prefix = "len";

@@ -17,6 +17,7 @@
 #include <webcpp/wire/visitor.hpp>
 
 #include <boost/charconv/from_chars.hpp>
+#include <boost/config.hpp>
 #include <boost/mp11.hpp>
 #include <boost/system/error_code.hpp>
 #include <boost/variant2/variant.hpp>
@@ -25,6 +26,7 @@
 #include <array>
 #include <bitset>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -437,10 +439,9 @@ struct key_validation<B> {
     B::key_state validator{};
 };
 
-/** Read a described record: keys matched by name, closed by default. */
-template <class B, class T, bool Reuse>
-    requires record_for<T, B>
-struct input_state<B, T, Reuse> : key_validation<B> {
+/** Match record keys and skip unknown subtrees for both input strategies. */
+template <class B, class T>
+struct record_input : key_validation<B> {
     /** The record's schema under the binding. */
     using schema = record_schema<T, B>;
     /** The length of the longest described key, the size of the key storage. */
@@ -477,29 +478,10 @@ struct input_state<B, T, Reuse> : key_validation<B> {
     std::size_t skip_depth{};
     /** The members already seen, to report repeated and missing keys. */
     std::bitset<schema::count == 0 ? 1 : schema::count> seen;
-    /** The input state of the active member. */
-    input_members<B, T, Reuse> child;
 
-    /** Offer one event to the record. */
-    accept operator()(T& out, event const& e, boost::system::error_code& ec,
-                      project_options const& opt) {
-        switch (state) {
-            case phase::open:
-                if (e.kind != event_kind::begin_map) {
-                    return fail_input<B>(ec, errc::type_mismatch);
-                }
-                state = phase::key;
-                seen.reset();
-                return accept::pending;
-            case phase::key: return key(e, ec, opt);
-            case phase::value: return value(out, e, ec, opt);
-            case phase::skip: return skipping(e);
-        }
-        return accept::pending;
-    }
-
-private:
-    accept key(event const& e, boost::system::error_code& ec, project_options const& opt) {
+    /** Match one key fragment or finish the record. */
+    BOOST_FORCEINLINE accept key(event const& e, boost::system::error_code& ec,
+                                 project_options const& opt) {
         if (!key_started && e.kind == event_kind::end_map) {
             state = phase::open;
             if (seen.count() != schema::count) {
@@ -555,25 +537,7 @@ private:
         return accept::pending;
     }
 
-    accept value(T& out, event const& e, boost::system::error_code& ec,
-                 project_options const& opt) {
-        if constexpr (schema::count == 0) {
-            std::unreachable();  // no key of an empty record is found
-        } else {
-            return schema::visit(out, member, [&](auto& field) {
-                using field_type = std::remove_cvref_t<decltype(field)>;
-                auto& current = child.template get<field_type>();
-                auto const r = current(field, e, ec, opt);
-                if (r == accept::complete) {
-                    child.finish();
-                    state = phase::key;
-                    return accept::pending;
-                }
-                return r;
-            });
-        }
-    }
-
+    /** Consume one event of an ignored subtree. */
     accept skipping(event const& e) {
         if (e.kind == event_kind::begin_array || e.kind == event_kind::begin_map) {
             ++skip_depth;
@@ -591,7 +555,192 @@ private:
     }
 };
 
+/** A resumable reader retains the active member between callbacks. */
+template <class B, class T, bool Reuse>
+    requires record_for<T, B>
+struct input_state<B, T, Reuse> {
+    /** Progress through the record. */
+    record_input<B, T> record;
+    /** The input state of the active member. */
+    input_members<B, T, Reuse> child;
+
+    /** Offer one event to the record. */
+    accept operator()(T& out, event const& e, boost::system::error_code& ec,
+                      project_options const& opt) {
+        using fields = record_input<B, T>;
+        using schema = fields::schema;
+        using phase = fields::phase;
+        switch (record.state) {
+            case phase::open:
+                if (e.kind != event_kind::begin_map) {
+                    return fail_input<B>(ec, errc::type_mismatch);
+                }
+                record.state = phase::key;
+                record.seen.reset();
+                return accept::pending;
+            case phase::key: return record.key(e, ec, opt);
+            case phase::skip: return record.skipping(e);
+            case phase::value:
+                if constexpr (schema::count != 0) {
+                    auto const result = schema::visit(out, record.member, [&](auto& field) {
+                        using field_type = std::remove_cvref_t<decltype(field)>;
+                        auto& current = child.template get<field_type>();
+                        return current(field, e, ec, opt);
+                    });
+                    if (result == accept::complete) {
+                        child.finish();
+                        record.state = phase::key;
+                        return accept::pending;
+                    }
+                    return result;
+                }
+        }
+        return fail_input<B>(ec, errc::invalid_state);
+    }
+};
+
+/** Consume one subtree while its parent remains at the current member or element. */
+template <class B, class Source>
+class value_reader {
+    Source& next_;
+    boost::system::error_code& ec_;
+    project_options const& options_;
+
+    template <class T>
+    accept sequence(T& out, event const& first) {
+        if (first.kind != event_kind::begin_array) {
+            return fail_input<B>(ec_, errc::type_mismatch);
+        }
+        sequence_input<T, B, true> element;
+        element.begin(out);
+        for (;;) {
+            auto const e = next_(false, ec_);
+            if (ec_) {
+                return accept::failed;
+            }
+            if (e.kind == event_kind::end_array) {
+                element.finish(out);
+                return accept::complete;
+            }
+            if (read(element.current(out), e) != accept::complete || !element.publish(out, ec_)) {
+                return accept::failed;
+            }
+        }
+    }
+
+    template <class T>
+    accept record(T& out, event const& first) {
+        using fields = record_input<B, T>;
+        using schema = fields::schema;
+        if (first.kind != event_kind::begin_map) {
+            return fail_input<B>(ec_, errc::type_mismatch);
+        }
+        fields keys;
+        for (;;) {
+            auto const key = next_(false, ec_);
+            if (ec_) {
+                return accept::failed;
+            }
+            auto const result = keys.key(key, ec_, options_);
+            if (result != accept::pending) {
+                return result;
+            }
+            if (keys.key_started) {
+                continue;
+            }
+            if (keys.state == fields::phase::skip) {
+                do {
+                    auto const e = next_(false, ec_);
+                    if (ec_) {
+                        return accept::failed;
+                    }
+                    keys.skipping(e);
+                } while (keys.state == fields::phase::skip);
+            } else if constexpr (schema::count != 0) {
+                auto const e = next_(false, ec_);
+                if (ec_ || schema::visit(out, keys.member, [&](auto& field) {
+                               return read(field, e);
+                           }) != accept::complete) {
+                    return accept::failed;
+                }
+            }
+        }
+    }
+
+    template <class T>
+    accept read(T& out, event const& first) {
+        if constexpr (sequence_for<T, B> && !stateful_leaf<B, T>) {
+            return sequence(out, first);
+        } else if constexpr (record_for<T, B>) {
+            return record(out, first);
+        } else {
+            // Keep the binding's scalar, compact sequence and map conversions.
+            input_state<B, T, true> state{};
+            auto result = state(out, first, ec_, options_);
+            while ((result == accept::pending || result == accept::pending_bytes) && !ec_) {
+                auto const e = next_(result == accept::pending_bytes, ec_);
+                if (ec_) {
+                    return accept::failed;
+                }
+                result = state(out, e, ec_, options_);
+            }
+            return result;
+        }
+    }
+
+public:
+    /** Bind the source and its error channel for this read. */
+    value_reader(Source& next, boost::system::error_code& ec, project_options const& opt)
+        : next_(next), ec_(ec), options_(opt) {}
+
+    /** Read the root without advancing into a subsequent value. */
+    template <class T>
+    void operator()(T& out) {
+        ec_.clear();
+        auto const first = next_(false, ec_);
+        if (ec_) {
+            return;
+        }
+        auto const result = read(out, first);
+        if (result != accept::complete && !ec_) {
+            ec_ = failure<B>(errc::invalid_state);
+        }
+    }
+};
+
 }  // namespace detail
+
+/** Fill a destination from one complete value supplied on demand.
+
+    The source checks the format grammar and returns the next event from
+    `next(accepts_bytes, ec)`, with matching container boundaries.
+    Its payload remains valid until the next call. A true first argument
+    permits a run of octets in place of individual elements. The source
+    sets the error code if it cannot supply an event, including at an
+    unexpected end. No event after the root is requested.
+
+    Storage reuse and partial updates on failure follow the direct mode
+    of typed_reader. A format that needs to suspend a read between events
+    can use that visitor instead.
+
+    @tparam B Binding for the destination and error codes.
+    @tparam T Destination type.
+    @tparam Source Callable supplying generic events.
+    @param out Destination to update in place.
+    @param next Source of events, advanced through one value.
+    @param ec Cleared on entry and set on failure.
+    @param options Policy for unknown record keys.
+    @see "Typed input"
+*/
+template <class B, class T, class Source>
+    requires destination_for<T, B> && requires(Source& next, boost::system::error_code& ec) {
+        { next(false, ec) } -> std::same_as<event>;
+    }
+void read_value(T& out, Source& next, boost::system::error_code& ec,
+                project_options const& options = {}) {
+    detail::value_reader<B, Source> reader(next, ec, options);
+    reader(out);
+}
 
 /** A visitor that fills an application destination from generic events.
 

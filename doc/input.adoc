@@ -217,6 +217,20 @@ A failure can leave fields or elements partially updated alongside an old suffix
 Check the result before using the decoded value. A failed destination remains valid
 for destruction or reuse. The default reader retains staged record publication.
 
+A format that supplies the next event on demand can call
+`wire::read_value<Binding>(out, next, ec, options)` for a single value.
+The call fills existing storage with the same publication and error rules as
+the reader in reuse mode. It returns after the last event of that value,
+without reading ahead. The format checks the rest of its input for trailing
+data. For input that can pause between events, use the visitor instead.
+
+The source checks the format grammar, including matching container boundaries,
+and returns one `wire::event` from `next(accepts_bytes, ec)`.
+The event's borrowed data must last until the next call. The source sets
+`ec` on failure, including premature exhaustion. A true first argument
+permits an octet block in place of individual elements. The source can
+still deliver one element at a time.
+
 A stateful leaf supplies `leaf_state<T>` and `accept_leaf(state, out, event, ec)`.
 State spans the fragments of one value and is discarded on completion.
 A leaf converts with the binding's `accept_leaf(out, event, ec)` when it declares one, else:

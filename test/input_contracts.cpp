@@ -7,6 +7,7 @@
 #include <webcpp/wire.hpp>
 
 #include <boost/core/lightweight_test.hpp>
+#include <boost/describe.hpp>
 #include <boost/throw_exception.hpp>
 
 #include <array>
@@ -193,6 +194,114 @@ struct checked_binding {
     }
 };
 
+struct sample_row {
+    int value{};
+    std::string text;
+};
+BOOST_DESCRIBE_STRUCT(sample_row, (), (value, text))
+
+struct row_binding : checked_binding {
+    template <class T>
+    static constexpr bool map_key = std::same_as<T, int>;
+
+    template <class T>
+    static constexpr bool leaf = std::same_as<T, int> || std::same_as<T, std::string>;
+};
+
+struct event_source {
+    std::span<wire::event const> input;
+    std::size_t pos{};
+
+    wire::event operator()(bool bytes, error_code& ec) {
+        BOOST_TEST(!bytes);
+        if (pos == input.size()) {
+            ec = wire::errc::incomplete;
+            return {};
+        }
+        return input[pos++];
+    }
+};
+
+void complete_value() {
+    using enum wire::event_kind;
+    std::array const events{
+        wire::event{.kind = begin_array},
+        wire::event{.kind = begin_map},
+        wire::make_text("extra"),
+        wire::event{.kind = tag},
+        wire::event{.kind = begin_array},
+        wire::event{.kind = begin_map},
+        wire::event{.kind = end_map},
+        wire::event{.kind = end_array},
+        part("te", true),
+        wire::make_text("xt"),
+        part("he", true),
+        wire::make_text("llo"),
+        wire::make_text("value"),
+        wire::make_integer(17),
+        wire::event{.kind = end_map},
+        wire::event{.kind = end_array},
+        wire::make_integer(11),
+    };
+    error_code ec = wire::errc::invalid_state;
+    std::vector<sample_row> out(3);
+    auto const* const storage = out.data();
+    event_source in{.input = events};
+    wire::read_value<row_binding>(out, in, ec);
+    BOOST_TEST(ec == wire::errc::unknown_field);
+    BOOST_TEST_EQ(in.pos, 3u);
+    wire::project_options const opt{.unknown = wire::unknown_keys::ignore};
+    for (std::size_t n = 0; n < events.size() - 1; ++n) {
+        event_source cut{.input = std::span(events).first(n)};
+        wire::read_value<row_binding>(out, cut, ec, opt);
+        BOOST_TEST(ec == wire::errc::incomplete);
+        BOOST_TEST_EQ(cut.pos, n);
+        BOOST_TEST_EQ(out.size(), 3u);
+    }
+    in.pos = 0;
+    wire::read_value<row_binding>(out, in, ec, opt);
+    BOOST_TEST(!ec && out.data() == storage && out.size() == 1);
+    BOOST_TEST(!out.empty() && out.front().value == 17 && out.front().text == "hello");
+    BOOST_TEST_EQ(in.pos, events.size() - 1);
+    int last = 0;
+    wire::read_value<row_binding>(last, in, ec);
+    BOOST_TEST(!ec && last == 11 && in.pos == events.size());
+
+    auto invalid = events;
+    invalid[12] = wire::make_text("text");
+    event_source duplicate{.input = invalid};
+    wire::read_value<row_binding>(out, duplicate, ec, opt);
+    BOOST_TEST(ec == wire::errc::duplicate_key && duplicate.pos == 13);
+    invalid[12] = wire::event{.kind = end_map};
+    event_source missing{.input = invalid};
+    wire::read_value<row_binding>(out, missing, ec, opt);
+    BOOST_TEST(ec == wire::errc::missing_field && missing.pos == 13);
+}
+
+void complete_map() {
+    using enum wire::event_kind;
+    std::array const events{
+        wire::event{.kind = begin_map}, wire::make_integer(7),    wire::event{.kind = begin_array},
+        wire::make_text("blue"),        wire::make_text("green"), wire::event{.kind = end_array},
+        wire::event{.kind = end_map},
+    };
+    std::map<int, std::vector<std::string>> out{{1, {"old"}}};
+    error_code ec;
+    event_source wrong{.input = std::span(events).subspan(1)};
+    wire::read_value<row_binding>(out, wrong, ec);
+    BOOST_TEST(ec == wire::errc::type_mismatch && out.size() == 1 && out.contains(1));
+
+    event_source partial{.input = std::span(events).first(5)};
+    wire::read_value<row_binding>(out, partial, ec);
+    BOOST_TEST(ec == wire::errc::incomplete && out.empty());
+
+    event_source in{.input = events};
+    wire::read_value<row_binding>(out, in, ec);
+    BOOST_TEST(!ec && in.pos == events.size());
+    decltype(out) const expected{{7, {"blue", "green"}}};
+    BOOST_TEST(out == expected);
+}
+
 void consecutive_roots() {
     std::array const events{wire::make_integer(7), wire::make_integer(11)};
     cursor in{.events = events};
@@ -220,6 +329,35 @@ void consecutive_roots() {
 
 #ifndef WEBCPP_WIRE_NO_EXCEPTIONS
 struct construction_failure : std::exception {};
+
+struct throwing_binding : row_binding {
+    struct key_state {
+        [[nodiscard]] static bool feed(std::span<std::byte const> data) {
+            if (data.size() == 1) {
+                boost::throw_exception(construction_failure{});
+            }
+            return true;
+        }
+
+        [[nodiscard]] static bool finish() { return true; }
+    };
+};
+
+void interrupted_key() {
+    using enum wire::event_kind;
+    sample_row out;
+    wire::typed_reader<sample_row, throwing_binding> reader(out);
+    error_code ec;
+    reader(wire::event{.kind = begin_map}, ec);
+    reader(wire::make_text("text"), ec);
+    reader(wire::make_text("hello"), ec);
+    reader(wire::make_text("value"), ec);
+    reader(wire::make_integer(17), ec);
+    BOOST_TEST(!ec && !reader.done());
+    BOOST_TEST_THROWS(reader(wire::make_text("x"), ec), construction_failure);
+    reader(wire::event{.kind = end_map}, ec);
+    BOOST_TEST(ec == wire::errc::type_mismatch && !reader.done());
+}
 
 // A staged root has no allocator. Mapped values get a per-destination construction counter.
 struct guarded_number {
@@ -389,6 +527,13 @@ void refused_insertion() {
     BOOST_TEST_EQ(out.clears, 1u);
     BOOST_TEST_EQ(out.attempts, Mode == rejection::full ? 1u : 2u);
     BOOST_TEST(out.values == std::list{7});
+
+    one_slot<Mode> fresh;
+    event_source source{.input = events};
+    wire::read_value<checked_binding>(fresh, source, ec);
+    BOOST_TEST(ec == boost::system::errc::no_buffer_space);
+    BOOST_TEST_EQ(source.pos, 3u);
+    BOOST_TEST(fresh.values == std::list{7});
 }
 
 }  // namespace
@@ -396,7 +541,10 @@ void refused_insertion() {
 int main() {
     cursor_control();
     consecutive_roots();
+    complete_value();
+    complete_map();
 #ifndef WEBCPP_WIRE_NO_EXCEPTIONS
+    interrupted_key();
     interrupted_map_value();
     interrupted_root();
 #endif
